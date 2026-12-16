@@ -1,5 +1,12 @@
 package com.securechat.app.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -22,6 +29,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,13 +61,18 @@ fun ChatListRow(
     val hasUnread = unreadCount > 0L
     val unreadBadgeLabel = if (unreadCount > 99) "99+" else unreadCount.toString()
     val unreadStateText = if (hasUnread) stringResource(R.string.cd_unread_count, unreadCount.toInt()) else null
+    val rowBgColor by animateColorAsState(
+        targetValue = if (hasUnread) SecureChatTheme.colors.unreadHighlight else Color.Transparent,
+        animationSpec = tween(200),
+        label = "chat_row_unread_bg"
+    )
 
     Row(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 2.dp)
             .clip(MaterialTheme.shapes.medium)
-            .background(if (hasUnread) SecureChatTheme.colors.unreadHighlight else Color.Transparent)
+            .background(rowBgColor)
             .sizeIn(minHeight = 72.dp)
             .clickable(onClick = onClick)
             .semantics(mergeDescendants = true) {
@@ -151,23 +164,29 @@ fun ChatListRow(
                     }
                 }
 
-                if (hasUnread) {
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Surface(
-                        color = MaterialTheme.colorScheme.primary,
-                        shape = CircleShape,
-                        modifier = Modifier.sizeIn(minWidth = 22.dp, minHeight = 22.dp)
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                AnimatedVisibility(
+                    visible = hasUnread,
+                    enter = scaleIn(tween(160)) + fadeIn(tween(160)),
+                    exit = scaleOut(tween(120)) + fadeOut(tween(120))
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            color = MaterialTheme.colorScheme.primary,
+                            shape = CircleShape,
+                            modifier = Modifier.sizeIn(minWidth = 22.dp, minHeight = 22.dp)
                         ) {
-                            Text(
-                                text = unreadBadgeLabel,
-                                color = MaterialTheme.colorScheme.onPrimary,
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 1
-                            )
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = unreadBadgeLabel,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
                 }

@@ -32,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
@@ -41,6 +42,7 @@ import coil.compose.SubcomposeAsyncImage
 import com.securechat.app.R
 import com.securechat.app.data.model.Message
 import com.securechat.app.ui.theme.SecureChatTheme
+import com.securechat.app.ui.theme.TelegramDarkSeenTick
 
 enum class MessageDeliveryState {
     SENDING,
@@ -68,13 +70,14 @@ fun MessageBubble(
     val deletedLabel = stringResource(R.string.label_message_deleted)
     val isDeleted = message.text == deletedLabel
     val isDecryptionError = message.isDecryptionFailed
+    val isImageOnly = message.imageUrl != null && message.text.isBlank() && !isDeleted && !isDecryptionError
     val colors = SecureChatTheme.colors
 
     val bubbleShape = RoundedCornerShape(
-        topStart = if (!isMe && !isFirstInGroup) 6.dp else 18.dp,
-        topEnd = if (isMe && !isFirstInGroup) 6.dp else 18.dp,
-        bottomStart = if (!isMe && isLastInGroup) 4.dp else if (!isMe) 6.dp else 18.dp,
-        bottomEnd = if (isMe && isLastInGroup) 4.dp else if (isMe) 6.dp else 18.dp
+        topStart = if (!isMe && !isFirstInGroup) 6.dp else 16.dp,
+        topEnd = if (isMe && !isFirstInGroup) 6.dp else 16.dp,
+        bottomStart = if (!isMe && isLastInGroup) 4.dp else if (!isMe) 6.dp else 16.dp,
+        bottomEnd = if (isMe && isLastInGroup) 4.dp else if (isMe) 6.dp else 16.dp
     )
 
     val containerColor = when {
@@ -118,7 +121,7 @@ fun MessageBubble(
                     )
                 }
             }
-            Spacer(modifier = Modifier.width(8.dp))
+            Spacer(modifier = Modifier.width(6.dp))
         }
 
         Column(
@@ -127,14 +130,14 @@ fun MessageBubble(
             Surface(
                 color = containerColor,
                 shape = bubbleShape,
-                shadowElevation = if (isDeleted) 0.dp else 1.dp,
+                shadowElevation = if (!colors.isDark && !isDeleted) 1.dp else 0.dp,
                 border = when {
                     deliveryState == MessageDeliveryState.FAILED && isMe -> BorderStroke(1.dp, MaterialTheme.colorScheme.error)
-                    !isMe -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    !isMe && !colors.isDark -> BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
                     else -> null
                 },
                 modifier = Modifier
-                    .widthIn(max = 280.dp)
+                    .widthIn(min = 68.dp, max = 296.dp)
                     .clip(bubbleShape)
                     .let { base ->
                         if (deliveryState == MessageDeliveryState.FAILED && onRetryClick != null) {
@@ -150,29 +153,23 @@ fun MessageBubble(
                     }
                     .semantics(mergeDescendants = true) {}
             ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                    if (isDecryptionError) {
-                        Text(
-                            text = stringResource(R.string.label_decryption_failed),
-                            style = MaterialTheme.typography.bodyMedium.copy(fontStyle = FontStyle.Italic),
-                            color = contentColor
-                        )
-                    } else if (message.imageUrl != null && !isDeleted) {
-                        val imageUrl = message.imageUrl
+                if (isImageOnly) {
+                    val imageUrl = message.imageUrl.orEmpty()
+                    Box(modifier = Modifier.padding(3.dp)) {
                         SubcomposeAsyncImage(
                             model = imageUrl,
                             contentDescription = stringResource(R.string.cd_message_image),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 120.dp, max = 240.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .heightIn(min = 140.dp, max = 260.dp)
+                                .clip(RoundedCornerShape(13.dp))
                                 .clickable { onImageClick(imageUrl) },
                             contentScale = ContentScale.Crop,
                             loading = {
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(160.dp)
+                                        .height(170.dp)
                                         .background(MaterialTheme.colorScheme.surfaceContainerHigh),
                                     contentAlignment = Alignment.Center
                                 ) {
@@ -198,72 +195,163 @@ fun MessageBubble(
                                 }
                             }
                         )
-                        if (message.text.isNotBlank()) {
-                            Spacer(modifier = Modifier.height(8.dp))
-                        }
-                    }
 
-                    if (!isDecryptionError && (message.text.isNotBlank() || isDeleted)) {
-                        Text(
-                            text = message.text,
-                            style = if (isDeleted) {
-                                MaterialTheme.typography.bodyLarge.copy(fontStyle = FontStyle.Italic)
-                            } else {
-                                MaterialTheme.typography.bodyLarge
-                            },
-                            color = contentColor
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.End)
-                            .padding(top = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = if (deliveryState == MessageDeliveryState.FAILED) {
-                                stringResource(R.string.status_failed)
-                            } else {
-                                formattedTime
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = metaColor
-                        )
-                        if (isMe) {
-                            Spacer(modifier = Modifier.width(4.dp))
-                            val (statusIcon, statusDesc, statusTint) = when (deliveryState) {
-                                MessageDeliveryState.SENDING -> Triple(
-                                    Icons.Outlined.Schedule,
-                                    stringResource(R.string.cd_message_sending),
-                                    metaColor
-                                )
-                                MessageDeliveryState.SENT -> Triple(
-                                    Icons.Default.Done,
-                                    stringResource(R.string.cd_message_sent),
-                                    metaColor
-                                )
-                                MessageDeliveryState.SEEN -> Triple(
-                                    Icons.Default.DoneAll,
-                                    stringResource(R.string.cd_message_seen),
-                                    colors.outgoingSeenTick
-                                )
-                                MessageDeliveryState.FAILED -> Triple(
-                                    Icons.Outlined.ErrorOutline,
-                                    stringResource(R.string.cd_message_failed),
-                                    MaterialTheme.colorScheme.onErrorContainer
-                                )
-                            }
-                            Icon(
-                                imageVector = statusIcon,
-                                contentDescription = statusDesc,
-                                tint = statusTint,
-                                modifier = Modifier.size(14.dp)
+                        Surface(
+                            color = Color(0x8A000000),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(6.dp)
+                        ) {
+                            MessageMetaRow(
+                                isMe = isMe,
+                                deliveryState = deliveryState,
+                                formattedTime = formattedTime,
+                                metaColor = Color.White,
+                                seenTickColor = TelegramDarkSeenTick,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                             )
                         }
                     }
+                } else {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)) {
+                        if (isDecryptionError) {
+                            Text(
+                                text = stringResource(R.string.label_decryption_failed),
+                                style = MaterialTheme.typography.bodyMedium.copy(fontStyle = FontStyle.Italic),
+                                color = contentColor
+                            )
+                        } else if (message.imageUrl != null && !isDeleted) {
+                            val imageUrl = message.imageUrl
+                            SubcomposeAsyncImage(
+                                model = imageUrl,
+                                contentDescription = stringResource(R.string.cd_message_image),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 120.dp, max = 240.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { onImageClick(imageUrl) },
+                                contentScale = ContentScale.Crop,
+                                loading = {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(160.dp)
+                                            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(24.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    }
+                                },
+                                error = {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(120.dp)
+                                            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.BrokenImage,
+                                            contentDescription = stringResource(R.string.cd_message_image),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            )
+                            if (message.text.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                            }
+                        }
+
+                        if (!isDecryptionError && (message.text.isNotBlank() || isDeleted)) {
+                            Text(
+                                text = message.text,
+                                style = if (isDeleted) {
+                                    MaterialTheme.typography.bodyLarge.copy(fontStyle = FontStyle.Italic)
+                                } else {
+                                    MaterialTheme.typography.bodyLarge
+                                },
+                                color = contentColor
+                            )
+                        }
+
+                        MessageMetaRow(
+                            isMe = isMe,
+                            deliveryState = deliveryState,
+                            formattedTime = formattedTime,
+                            metaColor = metaColor,
+                            seenTickColor = if (deliveryState == MessageDeliveryState.FAILED && isMe) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                colors.outgoingSeenTick
+                            },
+                            modifier = Modifier
+                                .align(Alignment.End)
+                                .padding(top = 3.dp)
+                        )
+                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun MessageMetaRow(
+    isMe: Boolean,
+    deliveryState: MessageDeliveryState,
+    formattedTime: String,
+    metaColor: Color,
+    seenTickColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = if (deliveryState == MessageDeliveryState.FAILED) {
+                stringResource(R.string.status_failed)
+            } else {
+                formattedTime
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = metaColor
+        )
+        if (isMe) {
+            Spacer(modifier = Modifier.width(4.dp))
+            val (statusIcon, statusDesc, statusTint) = when (deliveryState) {
+                MessageDeliveryState.SENDING -> Triple(
+                    Icons.Outlined.Schedule,
+                    stringResource(R.string.cd_message_sending),
+                    metaColor
+                )
+                MessageDeliveryState.SENT -> Triple(
+                    Icons.Default.Done,
+                    stringResource(R.string.cd_message_sent),
+                    metaColor
+                )
+                MessageDeliveryState.SEEN -> Triple(
+                    Icons.Default.DoneAll,
+                    stringResource(R.string.cd_message_seen),
+                    seenTickColor
+                )
+                MessageDeliveryState.FAILED -> Triple(
+                    Icons.Outlined.ErrorOutline,
+                    stringResource(R.string.cd_message_failed),
+                    metaColor
+                )
+            }
+            Icon(
+                imageVector = statusIcon,
+                contentDescription = statusDesc,
+                tint = statusTint,
+                modifier = Modifier.size(14.dp)
+            )
         }
     }
 }

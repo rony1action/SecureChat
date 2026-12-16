@@ -12,34 +12,28 @@ class UserSearchMatcherTest {
         UserProfile(
             uid = "uid_alex_1234567890",
             displayName = "Alex Morgan",
-            displayNameLower = "alex morgan",
             email = "alex.morgan@example.com",
-            emailLower = "alex.morgan@example.com",
             status = "online",
             showOnlineStatus = true
         ),
         UserProfile(
             uid = "uid_rony_9876543210",
             displayName = "Md Rony",
-            displayNameLower = "",
             email = "rony1duet@gmail.com",
-            emailLower = "",
             status = "offline",
             showOnlineStatus = true
         ),
         UserProfile(
             uid = "uid_samira_555",
             displayName = "Samira Rahman",
-            displayNameLower = "samira rahman",
             email = "samira.r@company.io",
-            emailLower = "samira.r@company.io",
             status = "online",
             showOnlineStatus = true
         )
     )
 
     @Test
-    fun matchesMissingLowercaseFieldsAndPartialEmailSubstring() {
+    fun matchesPartialEmailSubstringWithoutPrecomputedFields() {
         val results = ChatRepository.rankAndFilterUsers(sampleUsers, "duet")
         assertEquals(listOf("uid_rony_9876543210"), results.map { it.uid })
     }

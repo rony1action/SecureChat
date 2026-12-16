@@ -128,4 +128,70 @@ class E2eeCryptoTest {
         assertNotNull(fp)
         assertEquals(fp, E2eeCrypto.computeKeyFingerprint(aPub))
     }
+
+    @Test
+    fun keyVaultWrapAndUnwrapRecoversIdentityAcrossDevicesAndDecryptsHistory() {
+        val aliceDevice1 = E2eeCrypto.generateIdentityKeyPair()
+        val bob = E2eeCrypto.generateIdentityKeyPair()
+        val alicePub = E2eeCrypto.encodePublicKey(aliceDevice1.public)
+        val bobPub = E2eeCrypto.encodePublicKey(bob.public)
+        val vaultCtx = "test-client-context"
+
+        // Bob encrypts a message to Alice's Device 1 public key
+        val bobKey = E2eeCrypto.deriveConversationKey(bob.private, alicePub, "uid_bob", "uid_alice")!!
+        val aad = E2eeCrypto.buildAad("chat_ab", "msg_hist_1", "uid_bob")
+        val cipher = E2eeCrypto.encrypt("Historic message readable on Device 2", bobKey, aad)
+
+        // Alice logs into Device 2 and recovers her KeyPair from keyVault
+        val wrapped = E2eeCrypto.wrapKeyPairForVault(aliceDevice1, "uid_alice", vaultCtx)
+        assertTrue(wrapped.startsWith(E2eeCrypto.VAULT_PREFIX))
+
+        val aliceDevice2 = E2eeCrypto.unwrapKeyPairFromVault(alicePub, wrapped, "uid_alice", vaultCtx)
+        assertNotNull(aliceDevice2)
+        assertEquals(alicePub, E2eeCrypto.encodePublicKey(aliceDevice2!!.public))
+
+        val device2Key = E2eeCrypto.deriveConversationKey(aliceDevice2.private, bobPub, "uid_alice", "uid_bob")!!
+        assertEquals("Historic message readable on Device 2", E2eeCrypto.decrypt(cipher, device2Key, aad))
+    }
+
+    @Test
+    fun vaultUnwrapRejectsWrongUid() {
+        val alice = E2eeCrypto.generateIdentityKeyPair()
+        val alicePub = E2eeCrypto.encodePublicKey(alice.public)
+        val wrapped = E2eeCrypto.wrapKeyPairForVault(alice, "uid_alice", "test-client-context")
+
+        assertNull(E2eeCrypto.unwrapKeyPairFromVault(alicePub, wrapped, "uid_attacker", "test-client-context"))
+    }
+
+    @Test
+    fun clearDataAndReloginRecoverVaultAndDecryptBothDirections() {
+        val aliceOriginal = E2eeCrypto.generateIdentityKeyPair()
+        val bobOriginal = E2eeCrypto.generateIdentityKeyPair()
+        val alicePub = E2eeCrypto.encodePublicKey(aliceOriginal.public)
+        val bobPub = E2eeCrypto.encodePublicKey(bobOriginal.public)
+        val vaultCtx = "test-client-context"
+
+        val aliceVault = E2eeCrypto.wrapKeyPairForVault(aliceOriginal, "uid_alice", vaultCtx)
+        val initialAliceKey = E2eeCrypto.deriveConversationKey(
+            aliceOriginal.private, bobPub, "uid_alice", "uid_bob"
+        )!!
+        val initialBobKey = E2eeCrypto.deriveConversationKey(
+            bobOriginal.private, alicePub, "uid_bob", "uid_alice"
+        )!!
+
+        val sentAad = E2eeCrypto.buildAad("chat_ab", "msg_out_1", "uid_alice")
+        val recvAad = E2eeCrypto.buildAad("chat_ab", "msg_in_1", "uid_bob")
+        val sentCipher = E2eeCrypto.encrypt("My own old message", initialAliceKey, sentAad)
+        val recvCipher = E2eeCrypto.encrypt("Peer old message", initialBobKey, recvAad)
+
+        // Simulate clearing app data / logging out on device and logging back in with zero local prefs:
+        // Only uid + Firestore publicKey + keyVault are available after login.
+        val aliceAfterRelogin = E2eeCrypto.unwrapKeyPairFromVault(alicePub, aliceVault, "uid_alice", vaultCtx)!!
+        val recoveredKey = E2eeCrypto.deriveConversationKey(
+            aliceAfterRelogin.private, bobPub, "uid_alice", "uid_bob"
+        )!!
+
+        assertEquals("My own old message", E2eeCrypto.decrypt(sentCipher, recoveredKey, sentAad))
+        assertEquals("Peer old message", E2eeCrypto.decrypt(recvCipher, recoveredKey, recvAad))
+    }
 }

@@ -1,6 +1,7 @@
 package com.securechat.app.ui.screen
 
 import android.net.Uri
+import android.util.Log
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -14,6 +15,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -25,8 +27,10 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Message
@@ -41,17 +45,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.SubcomposeAsyncImage
 import com.google.firebase.Timestamp
+import com.google.firebase.firestore.FirebaseFirestoreException
 import com.securechat.app.R
 import com.securechat.app.data.model.Message
 import com.securechat.app.data.model.UserProfile
@@ -63,7 +70,11 @@ import com.securechat.app.ui.components.MessageBubble
 import com.securechat.app.ui.components.MessageComposer
 import com.securechat.app.ui.components.MessageDeliveryState
 import com.securechat.app.ui.components.UserAvatarWithPresence
+import com.securechat.app.ui.components.canSeePeerPresence
+import com.securechat.app.ui.components.formatLastSeenText
+import com.securechat.app.ui.components.isPeerOnlineForViewer
 import com.securechat.app.ui.theme.SecureChatTheme
+import com.securechat.app.ui.theme.TelegramSystemStatusBar
 import com.securechat.app.util.ImageUtils
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -114,7 +125,10 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
     val context = LocalContext.current
     val repository = remember { ChatRepository.instance }
 
-    val initialMessages = remember(chatId) { repository.getCachedMessages(chatId) }
+    var activeChatId by rememberSaveable(chatId, otherUserId) { mutableStateOf(chatId) }
+    val initialMessages = remember(chatId) {
+        if (chatId == ChatRepository.NEW_CHAT_ID) emptyList() else repository.getCachedMessages(chatId)
+    }
     var messages by remember(chatId) { mutableStateOf(initialMessages.orEmpty()) }
     var isLoadingMessages by remember(chatId) { mutableStateOf(initialMessages == null) }
     var messagesError by remember { mutableStateOf(false) }
@@ -133,9 +147,16 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val imageErrorText = stringResource(R.string.error_image_processing)
+    val sendErrorText = stringResource(R.string.error_sending_message)
+    val sendPermissionErrorText = stringResource(R.string.error_sending_permission)
 
     val currentUser = repository.getCurrentUser()
     val currentUserId = currentUser?.uid ?: ""
+    var myUserProfile by remember(currentUserId) {
+        mutableStateOf(
+            if (currentUserId.isNotEmpty()) repository.getCachedUserProfile(currentUserId) else null
+        )
+    }
     var otherUser by remember(otherUserId) {
         mutableStateOf(
             if (otherUserId.isNotEmpty()) repository.getCachedUserProfile(otherUserId) else null
@@ -161,50 +182,65 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
         }
     }
 
+    LaunchedEffect(currentUserId) {
+        if (currentUserId.isNotEmpty()) {
+            repository.getUserProfile(currentUserId).collectLatest { myUserProfile = it }
+        }
+    }
+
     LaunchedEffect(otherUserId) {
         if (otherUserId.isNotEmpty()) {
             repository.getUserProfile(otherUserId).collectLatest { otherUser = it }
         }
     }
 
-    LaunchedEffect(chatId, otherUserId) {
-        if (otherUserId.isNotEmpty()) {
-            repository.getTypingStatus(chatId, otherUserId).collectLatest {
+    LaunchedEffect(activeChatId, otherUserId) {
+        if (otherUserId.isNotEmpty() && activeChatId != ChatRepository.NEW_CHAT_ID) {
+            repository.getTypingStatus(activeChatId, otherUserId).collectLatest {
                 isOtherTyping = it
             }
+        } else {
+            isOtherTyping = false
         }
     }
 
-    LaunchedEffect(chatId, text) {
+    LaunchedEffect(activeChatId, text) {
+        if (activeChatId == ChatRepository.NEW_CHAT_ID) return@LaunchedEffect
         if (text.isNotBlank()) {
             hasTypedRecently = true
-            repository.setTypingStatus(chatId, true)
+            repository.setTypingStatus(activeChatId, true)
             delay(3000)
-            repository.setTypingStatus(chatId, false)
+            repository.setTypingStatus(activeChatId, false)
             hasTypedRecently = false
         } else if (hasTypedRecently) {
-            repository.setTypingStatus(chatId, false)
+            repository.setTypingStatus(activeChatId, false)
             hasTypedRecently = false
         }
     }
 
-    DisposableEffect(chatId) {
+    DisposableEffect(activeChatId) {
         onDispose {
-            if (hasTypedRecently) {
+            if (hasTypedRecently && activeChatId != ChatRepository.NEW_CHAT_ID) {
                 CoroutineScope(Dispatchers.IO + NonCancellable).launch {
-                    repository.setTypingStatus(chatId, false)
+                    repository.setTypingStatus(activeChatId, false)
                 }
             }
         }
     }
 
-    LaunchedEffect(chatId, messagesRetryKey) {
+    LaunchedEffect(activeChatId, messagesRetryKey) {
+        if (activeChatId == ChatRepository.NEW_CHAT_ID) {
+            messages = emptyList()
+            isLoadingMessages = false
+            messagesError = false
+            return@LaunchedEffect
+        }
         if (messages.isEmpty()) {
             isLoadingMessages = true
         }
         messagesError = false
         var checkedInitialSeen = false
-        repository.getMessages(chatId, otherUserIdHint = otherUserId)
+        repository.getMessages(activeChatId, otherUserIdHint = otherUserId)
             .catch {
                 messagesError = true
                 isLoadingMessages = false
@@ -219,14 +255,14 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
                 messagesError = false
                 if (!checkedInitialSeen || loaded.any { it.senderId != currentUserId && it.status != "seen" }) {
                     checkedInitialSeen = true
-                    repository.markMessagesAsSeen(chatId)
+                    repository.markMessagesAsSeen(activeChatId)
                 }
             }
     }
 
     fun sendDraft(draftText: String, draftImage: String?, existingLocalId: String? = null) {
         if (!sendGate.compareAndSet(false, true)) return
-        val localId = existingLocalId ?: repository.newMessageId(chatId)
+        val localId = existingLocalId ?: repository.newMessageId(activeChatId)
         val pendingMsg = Message(
             id = localId,
             text = draftText,
@@ -251,16 +287,30 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
         isSending = true
         scope.launch {
             try {
-                repository.sendMessageOrThrow(
-                    chatId = chatId,
+                val createdOrExistingId = repository.sendMessageOrThrow(
+                    chatId = activeChatId,
+                    otherUserIdHint = otherUserId,
                     text = draftText,
                     imageUrl = draftImage,
                     messageId = localId
                 )
-                pendingMessages = pendingMessages.filterNot { it.localId == localId }
-            } catch (_: Exception) {
+                if (activeChatId != createdOrExistingId) {
+                    activeChatId = createdOrExistingId
+                }
+                pendingMessages = pendingMessages.map {
+                    if (it.localId == localId) it.copy(state = MessageDeliveryState.SENT) else it
+                }
+            } catch (e: Exception) {
+                Log.e("ChatWindowScreen", "Failed to send message", e)
                 pendingMessages = pendingMessages.map {
                     if (it.localId == localId) it.copy(state = MessageDeliveryState.FAILED) else it
+                }
+                val isPermissionDenied =
+                    (e as? FirebaseFirestoreException)?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+                scope.launch {
+                    snackbarHostState.showSnackbar(
+                        if (isPermissionDenied) sendPermissionErrorText else sendErrorText
+                    )
                 }
             } finally {
                 isSending = false
@@ -269,12 +319,15 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
         }
     }
 
+    val viewerShowOnline = myUserProfile?.showOnlineStatus != false
+
     ChatWindowContent(
-        chatId = chatId,
+        chatId = activeChatId,
         otherUserId = otherUserId,
         currentUserId = currentUserId,
         otherUser = otherUser,
         isOtherTyping = isOtherTyping,
+        viewerShowOnline = viewerShowOnline,
         messages = messages,
         pendingMessages = pendingMessages,
         isLoadingMessages = isLoadingMessages,
@@ -319,6 +372,7 @@ internal fun ChatWindowContent(
     currentUserId: String,
     otherUser: UserProfile?,
     isOtherTyping: Boolean,
+    viewerShowOnline: Boolean = true,
     messages: List<Message>,
     pendingMessages: List<PendingOutgoingMessage>,
     isLoadingMessages: Boolean,
@@ -412,103 +466,108 @@ internal fun ChatWindowContent(
         } else {
             stringResource(R.string.label_unknown_user)
         }
-    val otherOnline = otherUser != null && otherUser.status == "online" && otherUser.showOnlineStatus
+    val canSeePeerStatus = canSeePeerPresence(viewerShowOnline, otherUser)
+    val otherOnline = isPeerOnlineForViewer(viewerShowOnline, otherUser)
+    val colors = SecureChatTheme.colors
+
+    TelegramSystemStatusBar(lightIcons = true)
 
     Scaffold(
         modifier = Modifier.fillMaxSize(),
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = colors.chatWallpaper,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
-            Surface(color = MaterialTheme.colorScheme.surface) {
-                Column {
-                    TopAppBar(
-                        title = {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                UserAvatarWithPresence(
-                                    photoUrl = otherUser?.photoURL,
-                                    email = otherUser?.email,
-                                    displayName = otherUser?.displayName ?: "",
-                                    isOnline = otherOnline,
-                                    size = 40.dp,
-                                    showPresenceDot = otherOnline
+            Surface(
+                color = colors.telegramHeader,
+                shadowElevation = 2.dp
+            ) {
+                TopAppBar(
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            UserAvatarWithPresence(
+                                photoUrl = otherUser?.photoURL,
+                                email = otherUser?.email,
+                                displayName = otherUser?.displayName ?: "",
+                                isOnline = otherOnline,
+                                size = 40.dp,
+                                showPresenceDot = false
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text(
+                                    text = otherDisplayName,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = colors.onTelegramHeader
                                 )
-                                Spacer(modifier = Modifier.width(12.dp))
-                                Column {
-                                    Text(
-                                        text = otherDisplayName,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    val statusKey = when {
-                                        isOtherTyping -> 0
-                                        otherOnline -> 1
-                                        else -> 2
-                                    }
+                                val statusKey = when {
+                                    !canSeePeerStatus -> -1
+                                    isOtherTyping -> 0
+                                    otherOnline -> 1
+                                    otherUser != null && otherUser.lastSeen.seconds > 0L -> 2
+                                    else -> 3
+                                }
+                                AnimatedVisibility(
+                                    visible = statusKey >= 0,
+                                    enter = expandVertically(tween(150)) + fadeIn(tween(150)),
+                                    exit = shrinkVertically(tween(120)) + fadeOut(tween(120))
+                                ) {
                                     AnimatedContent(
-                                        targetState = statusKey,
+                                        targetState = statusKey.coerceAtLeast(0),
                                         transitionSpec = {
                                             fadeIn(tween(150)) togetherWith fadeOut(tween(120))
                                         },
                                         label = "chat_header_status"
                                     ) { stateKey ->
+                                        val statusText = when (stateKey) {
+                                            0 -> stringResource(R.string.label_typing)
+                                            1 -> stringResource(R.string.status_online)
+                                            2 -> formatLastSeenText(otherUser!!.lastSeen)
+                                            else -> stringResource(R.string.status_offline)
+                                        }
                                         Text(
-                                            text = when (stateKey) {
-                                                0 -> stringResource(R.string.label_typing)
-                                                1 -> stringResource(R.string.status_online)
-                                                else -> stringResource(R.string.status_offline)
-                                            },
+                                            text = statusText,
                                             style = MaterialTheme.typography.labelSmall,
                                             color = when (stateKey) {
-                                                0 -> MaterialTheme.colorScheme.primary
-                                                1 -> SecureChatTheme.colors.online
-                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                            }
+                                                0, 1 -> colors.onTelegramHeader
+                                                else -> colors.onTelegramHeaderMuted
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                 }
                             }
-                        },
-                        navigationIcon = {
-                            IconButton(
-                                onClick = onBackClick,
-                                modifier = Modifier.size(48.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                    contentDescription = stringResource(R.string.action_back),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        },
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = Color.Transparent,
-                            titleContentColor = MaterialTheme.colorScheme.onSurface
-                        )
+                        }
+                    },
+                    navigationIcon = {
+                        IconButton(
+                            onClick = onBackClick,
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = stringResource(R.string.action_back),
+                                tint = colors.onTelegramHeader
+                            )
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = Color.Transparent,
+                        titleContentColor = colors.onTelegramHeader
                     )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                }
+                )
             }
         },
         bottomBar = {
             Column(
                 modifier = Modifier
-                    .background(MaterialTheme.colorScheme.surface)
+                    .background(if (colors.isDark) colors.telegramHeader else MaterialTheme.colorScheme.surface)
                     .navigationBarsPadding()
                     .imePadding()
             ) {
-                AnimatedVisibility(
-                    visible = showEmojiPicker,
-                    enter = expandVertically(expandFrom = Alignment.Bottom) + fadeIn(tween(180)),
-                    exit = shrinkVertically(shrinkTowards = Alignment.Bottom) + fadeOut(tween(140))
-                ) {
-                    EmojiPicker(onEmojiSelected = { emoji ->
-                        onTextChange(text + emoji)
-                    })
-                }
-
                 MessageComposer(
                     text = text,
                     onTextChange = onTextChange,
@@ -528,13 +587,26 @@ internal fun ChatWindowContent(
                     isCompressingImage = isCompressingImage,
                     onSendClick = onSendMessage
                 )
+
+                AnimatedVisibility(
+                    visible = showEmojiPicker,
+                    enter = expandVertically(expandFrom = Alignment.Bottom, animationSpec = tween(180)) +
+                        fadeIn(tween(180)),
+                    exit = shrinkVertically(shrinkTowards = Alignment.Bottom, animationSpec = tween(140)) +
+                        fadeOut(tween(140))
+                ) {
+                    EmojiPicker(onEmojiSelected = { emoji ->
+                        onTextChange(text + emoji)
+                    })
+                }
             }
         }
     ) { innerPadding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .chatBackgroundPattern(SecureChatTheme.colors.patternTint),
+                .background(colors.chatWallpaper)
+                .chatBackgroundPattern(colors.patternTint),
             contentAlignment = Alignment.TopCenter
         ) {
             Box(
@@ -557,12 +629,63 @@ internal fun ChatWindowContent(
                         )
                     }
                     timelineItems.isEmpty() -> {
-                        EmptyState(
-                            icon = Icons.AutoMirrored.Filled.Message,
-                            title = stringResource(R.string.empty_thread_title),
-                            subtitle = stringResource(R.string.empty_thread_subtitle),
-                            modifier = Modifier.padding(innerPadding)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 24.dp, vertical = 24.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Surface(
+                                modifier = Modifier.widthIn(max = 320.dp),
+                                shape = RoundedCornerShape(20.dp),
+                                color = if (colors.isDark) {
+                                    colors.telegramHeader.copy(alpha = 0.92f)
+                                } else {
+                                    MaterialTheme.colorScheme.surface.copy(alpha = 0.94f)
+                                },
+                                border = BorderStroke(
+                                    width = 0.5.dp,
+                                    color = MaterialTheme.colorScheme.outlineVariant
+                                ),
+                                shadowElevation = if (colors.isDark) 0.dp else 2.dp
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(horizontal = 24.dp, vertical = 24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Surface(
+                                        modifier = Modifier.size(56.dp),
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.primaryContainer
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.Message,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                modifier = Modifier.size(26.dp)
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(14.dp))
+                                    Text(
+                                        text = stringResource(R.string.empty_thread_title),
+                                        style = MaterialTheme.typography.titleLarge,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = stringResource(R.string.empty_thread_subtitle),
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            }
+                        }
                     }
                     else -> {
                         LazyColumn(
@@ -639,8 +762,9 @@ internal fun ChatWindowContent(
                                         }
                                     }
                                 },
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                contentColor = MaterialTheme.colorScheme.onSurface,
+                                shape = CircleShape,
+                                containerColor = if (colors.isDark) colors.telegramHeader else MaterialTheme.colorScheme.surface,
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(48.dp)
                             ) {
                                 Icon(
@@ -753,20 +877,21 @@ internal fun ChatWindowContent(
 
 @Composable
 private fun DateSeparatorChip(label: String) {
+    val colors = SecureChatTheme.colors
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 12.dp),
+            .padding(vertical = 10.dp),
         contentAlignment = Alignment.Center
     ) {
         Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh
+            shape = RoundedCornerShape(14.dp),
+            color = colors.datePillBg
         ) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = colors.datePillText,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
             )
         }
@@ -952,30 +1077,51 @@ fun EmojiPicker(onEmojiSelected: (String) -> Unit) {
 }
 
 fun Modifier.chatBackgroundPattern(color: Color) = this.drawWithCache {
-    val step = 42.dp.toPx()
-    val plusSize = 8.dp.toPx()
+    val step = 56.dp.toPx()
+    val arm = 4.5.dp.toPx()
+    val ringRadius = 4.dp.toPx()
+    val dotRadius = 1.6.dp.toPx()
     val strokeWidth = 1.dp.toPx()
-    val halfPlus = plusSize / 2f
-    val cols = (size.width / step).toInt() + 1
-    val rows = (size.height / step).toInt() + 1
+    val ringStyle = Stroke(width = strokeWidth)
+    val cols = (size.width / step).toInt() + 2
+    val rows = (size.height / step).toInt() + 2
 
     onDrawBehind {
         for (x in 0..cols) {
-            val px = x * step
             for (y in 0..rows) {
+                val px = x * step + if (y % 2 == 1) step * 0.5f else 0f
                 val py = y * step
-                drawLine(
-                    color = color,
-                    start = Offset(px - halfPlus, py),
-                    end = Offset(px + halfPlus, py),
-                    strokeWidth = strokeWidth
-                )
-                drawLine(
-                    color = color,
-                    start = Offset(px, py - halfPlus),
-                    end = Offset(px, py + halfPlus),
-                    strokeWidth = strokeWidth
-                )
+                when ((x + y) % 3) {
+                    0 -> {
+                        drawCircle(
+                            color = color,
+                            radius = ringRadius,
+                            center = Offset(px, py),
+                            style = ringStyle
+                        )
+                    }
+                    1 -> {
+                        drawLine(
+                            color = color,
+                            start = Offset(px - arm, py - arm),
+                            end = Offset(px + arm, py + arm),
+                            strokeWidth = strokeWidth
+                        )
+                        drawLine(
+                            color = color,
+                            start = Offset(px + arm, py - arm),
+                            end = Offset(px - arm, py + arm),
+                            strokeWidth = strokeWidth
+                        )
+                    }
+                    else -> {
+                        drawCircle(
+                            color = color,
+                            radius = dotRadius,
+                            center = Offset(px, py)
+                        )
+                    }
+                }
             }
         }
     }

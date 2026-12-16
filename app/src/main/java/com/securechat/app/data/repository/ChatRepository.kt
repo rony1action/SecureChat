@@ -49,7 +49,7 @@ class ChatRepository {
     fun getCurrentUser() = auth.currentUser
 
     fun newMessageId(chatId: String): String =
-        db.collection("chats").document(chatId).collection("messages").document().id
+        db.collection("chats").document(chatId.ifBlank { NEW_CHAT_ID }).collection("messages").document().id
 
     fun getCachedChats(userId: String): List<Chat>? = chatsCache[userId]
 
@@ -57,7 +57,7 @@ class ChatRepository {
 
     fun getCachedUserProfile(userId: String): UserProfile? = profileCache[userId]
 
-    fun getCachedSuggestedUsers(): List<UserProfile>? = suggestedUsersCache
+    fun getCachedDirectoryUsers(): List<UserProfile>? = directoryUsersCache
 
     fun getOwnPublicKeyBase64(): String? {
         val uid = auth.currentUser?.uid ?: return null
@@ -69,7 +69,7 @@ class ChatRepository {
         chatsCache.clear()
         messagesCache.clear()
         profileCache.clear()
-        suggestedUsersCache = null
+        directoryUsersCache = null
         decryptedTextCache.clear()
         decryptedImageCache.clear()
         KeyManager.clearMemoryKeys()
@@ -89,11 +89,20 @@ class ChatRepository {
                     close(error)
                     return@addSnapshotListener
                 }
-                launch {
+                launch(Dispatchers.Default) {
                     val chats = snapshot?.documents?.map { doc ->
-                        async { doc.toChat(userId) }
+                        async {
+                            runCatching { doc.toChat(userId) }
+                                .onFailure { e ->
+                                    if (e is CancellationException) throw e
+                                    Log.e("ChatRepository", "Error parsing chat ${doc.id}", e)
+                                }
+                                .getOrNull()
+                        }
                     }?.awaitAll()?.filterNotNull()
-                        ?.sortedByDescending { it.updatedAt.seconds * 1_000_000_000L + it.updatedAt.nanoseconds }
+                        ?.sortedByDescending {
+                            it.lastActivityAt.seconds * 1_000_000_000L + it.lastActivityAt.nanoseconds
+                        }
                         ?: emptyList()
                     chatsCache[userId] = chats
                     trySend(chats)
@@ -107,100 +116,115 @@ class ChatRepository {
         val participantIds = participants.mapNotNull { it as? String }
         if (participantIds.isEmpty()) return null
 
+        val legacyLastMessageId = getString("lastMessageId").orEmpty()
+        var parsedLastMessage = parseLastMessage(
+            raw = get("lastMessage") as? Map<*, *>,
+            fallbackId = legacyLastMessageId
+        )
+
+        if (parsedLastMessage == null ||
+            (E2eeCrypto.isCiphertext(parsedLastMessage.text) && parsedLastMessage.id.isBlank())
+        ) {
+            val latestDoc = runCatching {
+                db.collection("chats").document(id).collection("messages")
+                    .orderBy("timestamp", Query.Direction.DESCENDING)
+                    .limit(1)
+                    .get().await()
+                    .documents.firstOrNull()
+            }.getOrNull()
+
+            if (latestDoc != null) {
+                parsedLastMessage = lastMessageFromMessageDoc(latestDoc) ?: parsedLastMessage
+            }
+        }
+
+        // Only hide truly empty ghost chats that have neither lastMessage nor any messages.
+        val resolvedLastMessage = parsedLastMessage ?: return null
+
         val unreadCountRaw = get("unreadCount") as? Map<*, *> ?: emptyMap<Any, Any>()
-        val parsedUnreadCount = unreadCountRaw.entries
+        val resolvedUnreadCount = unreadCountRaw.entries
             .mapNotNull { (key, value) ->
                 val userKey = key as? String ?: return@mapNotNull null
-                val count = (value as? Number)?.toLong() ?: 0L
+                val count = (value as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
                 userKey to count
             }
             .toMap()
 
-        // Web Sidebar parity: unread = messages from others with status !== "seen" (see React reduce on messages).
-        val resolvedUnreadForUser = countUnreadMessagesLikeWeb(chatId = id, userId = userId)
-
-        val mapVal = parsedUnreadCount[userId]
-        if (mapVal == null || mapVal != resolvedUnreadForUser) {
-            db.collection("chats").document(id)
-                .update("unreadCount.$userId", resolvedUnreadForUser)
-                .addOnFailureListener { e ->
-                    Log.w("ChatRepository", "Failed to sync unreadCount for chat $id", e)
-                }
-        }
-
-        val resolvedUnreadCount = parsedUnreadCount + (userId to resolvedUnreadForUser)
-        val lastMessageId = getString("lastMessageId") ?: ""
         val otherUserId = participantIds.find { it != userId } ?: userId
-        val parsedLastMessage = parseLastMessage(get("lastMessage") as? Map<*, *>)
-        val decryptedLastMessage = parsedLastMessage?.let {
-            decryptLastMessage(id, lastMessageId, it, userId, otherUserId)
-        }
+        val decryptedLastMessage = decryptLastMessage(id, resolvedLastMessage, userId, otherUserId)
 
         return Chat(
             id = id,
             participants = participantIds,
             lastMessage = decryptedLastMessage,
-            lastMessageId = lastMessageId,
             unreadCount = resolvedUnreadCount,
-            updatedAt = parseFlexibleTimestamp(get("updatedAt")) ?: Timestamp.now(),
-            createdAt = parseFlexibleTimestamp(get("createdAt")) ?: Timestamp.now()
+            createdAt = parseFlexibleTimestamp(get("createdAt"))
+                ?: parseFlexibleTimestamp(get("updatedAt"))
+                ?: resolvedLastMessage.timestamp
         )
     }
 
-    /**
-     * Matches web `Sidebar` chatMeta: reduce over message docs where
-     * `senderId !== currentUser && message.status !== 'seen'`.
-     */
-    private suspend fun countUnreadMessagesLikeWeb(chatId: String, userId: String): Long {
-        return try {
-            val snapshot = db.collection("chats")
-                .document(chatId)
-                .collection("messages")
-                .whereNotEqualTo("status", "seen")
-                .get()
-                .await()
-            snapshot.documents.count { doc ->
-                val senderId = doc.getString("senderId")
-                senderId != null && senderId != userId
-            }.toLong()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e("ChatRepository", "Error counting unread messages", e)
-            0L
+    private fun lastMessageFromMessageDoc(doc: DocumentSnapshot): LastMessage? {
+        val text = doc.getString("text") ?: ""
+        val imageUrl = doc.getString("imageUrl")
+        val senderId = doc.getString("senderId") ?: ""
+        if (text.isBlank() && imageUrl.isNullOrBlank() && senderId.isBlank()) return null
+
+        val resolvedText = if (text.isBlank() && !imageUrl.isNullOrBlank() && !E2eeCrypto.isCiphertext(imageUrl)) {
+            "\uD83D\uDCF7 Image"
+        } else if (text.isBlank() && !imageUrl.isNullOrBlank()) {
+            imageUrl
+        } else {
+            text
         }
-    }
-
-    private fun parseLastMessage(raw: Map<*, *>?): LastMessage? {
-        if (raw == null) return null
-
-        val text = raw["text"] as? String ?: ""
-        val senderId = raw["senderId"] as? String ?: ""
-        val status = raw["status"] as? String ?: "sent"
-        val timestamp = parseFlexibleTimestamp(raw["timestamp"]) ?: Timestamp.now()
-        val encrypted = raw["encrypted"] as? Boolean ?: E2eeCrypto.isCiphertext(text)
-        val senderPublicKey = raw["senderPublicKey"] as? String ?: ""
-        val recipientPublicKey = raw["recipientPublicKey"] as? String ?: ""
-
-        if (text.isBlank() && senderId.isBlank()) return null
-
         return LastMessage(
-            text = text,
+            id = doc.id,
+            text = resolvedText,
             senderId = senderId,
-            timestamp = timestamp,
-            status = status,
-            encrypted = encrypted,
-            senderPublicKey = senderPublicKey,
-            recipientPublicKey = recipientPublicKey
+            timestamp = parseFlexibleTimestamp(doc.get("timestamp")) ?: Timestamp.now(),
+            status = doc.getString("status") ?: "sent",
+            senderPublicKey = doc.getString("senderPublicKey") ?: "",
+            recipientPublicKey = doc.getString("recipientPublicKey") ?: ""
         )
     }
 
-    private suspend fun resolvePeerPublicKey(otherUserId: String): String {
+    private suspend fun fetchRemoteKeyVault(uid: String, forceRefresh: Boolean = false): KeyManager.RemoteKeyVault? {
+        if (uid.isBlank()) return null
+        if (!forceRefresh) {
+            profileCache[uid]?.takeIf { it.publicKey.isNotBlank() && it.keyVaults.containsKey(it.publicKey) }?.let {
+                val activeVault = it.keyVaults[it.publicKey].orEmpty()
+                return KeyManager.RemoteKeyVault(
+                    publicKey = it.publicKey,
+                    keyVault = activeVault,
+                    keyVaults = it.keyVaults
+                )
+            }
+        }
+        return runCatching {
+            val doc = db.collection("users").document(uid).get().await()
+            val profile = doc.toUserProfileSafe()
+            if (profile != null) {
+                profileCache[uid] = profile
+                val activeVault = profile.keyVaults[profile.publicKey].orEmpty()
+                KeyManager.RemoteKeyVault(
+                    publicKey = profile.publicKey,
+                    keyVault = activeVault,
+                    keyVaults = profile.keyVaults
+                )
+            } else {
+                null
+            }
+        }.getOrNull()
+    }
+
+    private suspend fun resolvePeerPublicKey(otherUserId: String, forceRefresh: Boolean = false): String {
         if (otherUserId.isBlank()) return ""
-        profileCache[otherUserId]?.publicKey?.takeIf { it.isNotBlank() }?.let { return it }
+        if (!forceRefresh) {
+            profileCache[otherUserId]?.publicKey?.takeIf { it.isNotBlank() }?.let { return it }
+        }
         return runCatching {
             val doc = db.collection("users").document(otherUserId).get().await()
-            val profile = doc.toObject(UserProfile::class.java)?.copy(uid = doc.id)
+            val profile = doc.toUserProfileSafe()
             if (profile != null) {
                 profileCache[otherUserId] = profile
             }
@@ -210,29 +234,60 @@ class ChatRepository {
 
     private suspend fun decryptLastMessage(
         chatId: String,
-        lastMessageId: String,
         lastMessage: LastMessage,
         myUid: String,
         otherUserId: String
     ): LastMessage {
-        if (!lastMessage.encrypted && !E2eeCrypto.isCiphertext(lastMessage.text)) {
+        if (!E2eeCrypto.isCiphertext(lastMessage.text)) {
             return lastMessage
         }
-        val peerKey = if (lastMessage.senderId == myUid) {
+        val expectedMyPub = if (lastMessage.senderId == myUid) {
+            lastMessage.senderPublicKey
+        } else {
+            lastMessage.recipientPublicKey
+        }
+        val initialPeerKey = if (lastMessage.senderId == myUid) {
             lastMessage.recipientPublicKey.ifBlank { resolvePeerPublicKey(otherUserId) }
         } else {
             lastMessage.senderPublicKey.ifBlank { resolvePeerPublicKey(otherUserId) }
         }
-        val secretKey = KeyManager.getOrDeriveConversationKey(myUid, otherUserId, peerKey)
-        val aad = E2eeCrypto.buildAad(chatId, lastMessageId, lastMessage.senderId)
-        val decrypted = if (secretKey != null) {
-            E2eeCrypto.decrypt(lastMessage.text, secretKey, aad)
-        } else {
-            null
+        val aad = E2eeCrypto.buildAad(chatId, lastMessage.id, lastMessage.senderId)
+        val initialKey = KeyManager.getOrDeriveConversationKey(
+            myUid = myUid,
+            otherUid = otherUserId,
+            peerPublicKeyB64 = initialPeerKey,
+            expectedMyPublicKeyB64 = expectedMyPub,
+            vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
+            remoteVaultSupplier = { fetchRemoteKeyVault(myUid) }
+        )
+        var decrypted = initialKey?.let { E2eeCrypto.decrypt(lastMessage.text, it, aad) }
+
+        if (decrypted == null) {
+            KeyManager.invalidateDerivedKeyCache(myUid)
+            val freshPeerKey = if (lastMessage.senderId == myUid) {
+                lastMessage.recipientPublicKey.ifBlank { resolvePeerPublicKey(otherUserId, forceRefresh = true) }
+            } else {
+                lastMessage.senderPublicKey.ifBlank { resolvePeerPublicKey(otherUserId, forceRefresh = true) }
+            }
+            val retryKey = KeyManager.getOrDeriveConversationKey(
+                myUid = myUid,
+                otherUid = otherUserId,
+                peerPublicKeyB64 = freshPeerKey,
+                expectedMyPublicKeyB64 = expectedMyPub,
+                vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
+                remoteVaultSupplier = { fetchRemoteKeyVault(myUid, forceRefresh = true) }
+            )
+            decrypted = retryKey?.let { E2eeCrypto.decrypt(lastMessage.text, it, aad) }
+        }
+
+        val displayText = when {
+            decrypted == null && E2eeCrypto.isCiphertext(lastMessage.text) -> ""
+            decrypted?.startsWith("data:image/") == true -> "\uD83D\uDCF7 Image"
+            else -> decrypted ?: lastMessage.text
         }
         return lastMessage.copy(
-            text = decrypted ?: "New message",
-            encrypted = true
+            text = displayText,
+            isDecryptionFailed = decrypted == null && E2eeCrypto.isCiphertext(lastMessage.text)
         )
     }
 
@@ -244,25 +299,54 @@ class ChatRepository {
     ): Message {
         val textIsCipher = E2eeCrypto.isCiphertext(message.text)
         val imageIsCipher = E2eeCrypto.isCiphertext(message.imageUrl)
-        if (!message.encrypted && !textIsCipher && !imageIsCipher) {
+        if (!textIsCipher && !imageIsCipher) {
             return message
         }
 
         val effectiveOtherUid = otherUserId.ifBlank { myUid }
-        val peerKey = if (message.senderId == myUid) {
+        val expectedMyPub = if (message.senderId == myUid) {
+            message.senderPublicKey
+        } else {
+            message.recipientPublicKey
+        }
+        val initialPeerKey = if (message.senderId == myUid) {
             message.recipientPublicKey.ifBlank { resolvePeerPublicKey(effectiveOtherUid) }
         } else {
             message.senderPublicKey.ifBlank { resolvePeerPublicKey(effectiveOtherUid) }
         }
 
-        val secretKey = KeyManager.getOrDeriveConversationKey(myUid, effectiveOtherUid, peerKey)
         val aad = E2eeCrypto.buildAad(chatId, message.id, message.senderId)
+        var secretKey = KeyManager.getOrDeriveConversationKey(
+            myUid = myUid,
+            otherUid = effectiveOtherUid,
+            peerPublicKeyB64 = initialPeerKey,
+            expectedMyPublicKeyB64 = expectedMyPub,
+            vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
+            remoteVaultSupplier = { fetchRemoteKeyVault(myUid) }
+        )
 
         var failed = false
         val plainText = if (textIsCipher) {
             val cacheKey = "$myUid|txt|${message.id}|${message.text.hashCode()}"
             decryptedTextCache[cacheKey] ?: run {
-                val dec = secretKey?.let { E2eeCrypto.decrypt(message.text, it, aad) }
+                var dec = secretKey?.let { E2eeCrypto.decrypt(message.text, it, aad) }
+                if (dec == null) {
+                    KeyManager.invalidateDerivedKeyCache(myUid)
+                    val refreshedPeerKey = if (message.senderId == myUid) {
+                        message.recipientPublicKey.ifBlank { resolvePeerPublicKey(effectiveOtherUid, forceRefresh = true) }
+                    } else {
+                        message.senderPublicKey.ifBlank { resolvePeerPublicKey(effectiveOtherUid, forceRefresh = true) }
+                    }
+                    secretKey = KeyManager.getOrDeriveConversationKey(
+                        myUid = myUid,
+                        otherUid = effectiveOtherUid,
+                        peerPublicKeyB64 = refreshedPeerKey,
+                        expectedMyPublicKeyB64 = expectedMyPub,
+                        vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
+                        remoteVaultSupplier = { fetchRemoteKeyVault(myUid, forceRefresh = true) }
+                    )
+                    dec = secretKey?.let { E2eeCrypto.decrypt(message.text, it, aad) }
+                }
                 if (dec != null) {
                     decryptedTextCache[cacheKey] = dec
                     dec
@@ -279,7 +363,24 @@ class ChatRepository {
         val plainImage = if (rawImage != null && imageIsCipher) {
             val cacheKey = "$myUid|img|${message.id}|${rawImage.hashCode()}"
             decryptedImageCache[cacheKey] ?: run {
-                val dec = secretKey?.let { E2eeCrypto.decrypt(rawImage, it, aad) }
+                var dec = secretKey?.let { E2eeCrypto.decrypt(rawImage, it, aad) }
+                if (dec == null) {
+                    KeyManager.invalidateDerivedKeyCache(myUid)
+                    val refreshedPeerKey = if (message.senderId == myUid) {
+                        message.recipientPublicKey.ifBlank { resolvePeerPublicKey(effectiveOtherUid, forceRefresh = true) }
+                    } else {
+                        message.senderPublicKey.ifBlank { resolvePeerPublicKey(effectiveOtherUid, forceRefresh = true) }
+                    }
+                    secretKey = KeyManager.getOrDeriveConversationKey(
+                        myUid = myUid,
+                        otherUid = effectiveOtherUid,
+                        peerPublicKeyB64 = refreshedPeerKey,
+                        expectedMyPublicKeyB64 = expectedMyPub,
+                        vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
+                        remoteVaultSupplier = { fetchRemoteKeyVault(myUid, forceRefresh = true) }
+                    )
+                    dec = secretKey?.let { E2eeCrypto.decrypt(rawImage, it, aad) }
+                }
                 if (dec != null) {
                     decryptedImageCache[cacheKey] = dec
                     dec
@@ -295,7 +396,6 @@ class ChatRepository {
         return message.copy(
             text = plainText,
             imageUrl = plainImage,
-            encrypted = true,
             isDecryptionFailed = failed
         )
     }
@@ -304,19 +404,12 @@ class ChatRepository {
     private fun parseFirestoreLong(value: Any?): Long =
         (value as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
 
-    private fun parseFlexibleTimestamp(value: Any?): Timestamp? {
-        return when (value) {
-            is Timestamp -> value
-            is Date -> Timestamp(value)
-            is Number -> Timestamp(Date(value.toLong()))
-            is String -> {
-                runCatching { Timestamp(Date(Instant.parse(value).toEpochMilli())) }.getOrNull()
-            }
-            else -> null
-        }
-    }
-
     fun getMessages(chatId: String, otherUserIdHint: String = ""): Flow<List<Message>> = callbackFlow {
+        if (chatId.isBlank() || chatId == NEW_CHAT_ID) {
+            trySend(emptyList())
+            awaitClose { }
+            return@callbackFlow
+        }
         var decryptJob: Job? = null
         val listener = db.collection("chats").document(chatId).collection("messages")
             .orderBy("timestamp", Query.Direction.ASCENDING)
@@ -327,7 +420,7 @@ class ChatRepository {
                     return@addSnapshotListener
                 }
                 val rawMessages = snapshot?.documents?.mapNotNull { doc ->
-                    runCatching { doc.toObject(Message::class.java)?.copy(id = doc.id) }.getOrNull()
+                    doc.toMessageSafe()
                 } ?: emptyList()
 
                 decryptJob?.cancel()
@@ -336,6 +429,12 @@ class ChatRepository {
                     val resolvedOtherUid = otherUserIdHint.ifBlank {
                         chatsCache[myUid]?.find { it.id == chatId }?.participants?.find { it != myUid }
                             ?: rawMessages.firstOrNull { it.senderId != myUid }?.senderId
+                            ?: runCatching {
+                                val chatDoc = db.collection("chats").document(chatId).get().await()
+                                (chatDoc.get("participants") as? List<*>)
+                                    ?.mapNotNull { it as? String }
+                                    ?.find { it != myUid }
+                            }.getOrNull()
                             ?: myUid
                     }
                     val decrypted = rawMessages.map { msg ->
@@ -351,29 +450,40 @@ class ChatRepository {
         }
     }
 
-    suspend fun sendMessage(
-        chatId: String,
-        text: String,
-        imageUrl: String? = null,
-        messageId: String? = null
-    ) {
-        runCatching { sendMessageOrThrow(chatId, text, imageUrl, messageId) }
-    }
-
     suspend fun sendMessageOrThrow(
         chatId: String,
+        otherUserIdHint: String = "",
         text: String,
         imageUrl: String? = null,
         messageId: String? = null
-    ) = withContext(Dispatchers.IO + NonCancellable) {
+    ): String = withContext(Dispatchers.IO + NonCancellable) {
         val userId = auth.currentUser?.uid ?: throw IllegalStateException("Not authenticated")
-        val chatRef = db.collection("chats").document(chatId)
 
-        val chatDoc = chatRef.get().await()
-        val participants = (chatDoc.get("participants") as? List<*>)
-            ?.mapNotNull { it as? String }
-            ?: emptyList()
-        val otherUserId = participants.find { it != userId } ?: ""
+        val resolvedExistingId = if (chatId == NEW_CHAT_ID) {
+            findExistingChatId(otherUserIdHint)
+        } else {
+            chatId
+        }
+        val isCreatingChat = resolvedExistingId == null
+        val chatRef = if (resolvedExistingId != null) {
+            db.collection("chats").document(resolvedExistingId)
+        } else {
+            db.collection("chats").document()
+        }
+        val targetChatId = chatRef.id
+
+        val otherUserId = if (!isCreatingChat) {
+            val chatDoc = chatRef.get().await()
+            val participants = (chatDoc.get("participants") as? List<*>)
+                ?.mapNotNull { it as? String }
+                ?: emptyList()
+            participants.find { it != userId } ?: otherUserIdHint
+        } else {
+            require(otherUserIdHint.isNotBlank() && otherUserIdHint != userId) {
+                "Invalid recipient for new chat"
+            }
+            otherUserIdHint
+        }
 
         val effectiveMsgId = messageId?.takeIf { it.isNotBlank() }
             ?: chatRef.collection("messages").document().id
@@ -381,12 +491,23 @@ class ChatRepository {
         val timestamp = Timestamp.now()
 
         // Ensure local E2EE keypair exists and encrypt when peer has published a public key.
-        val identity = KeyManager.getOrCreateIdentityKeyPair(userId)
+        val identity = KeyManager.getOrCreateIdentityKeyPair(
+            uid = userId,
+            vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
+            remoteVaultSupplier = { fetchRemoteKeyVault(userId) }
+        )
         val myPubKey = identity?.let { E2eeCrypto.encodePublicKey(it.public) } ?: ""
         val effectiveOtherId = otherUserId.ifBlank { userId }
         val peerPubKey = if (myPubKey.isNotBlank()) resolvePeerPublicKey(effectiveOtherId) else ""
         val sharedKey = if (identity != null && peerPubKey.isNotBlank()) {
-            KeyManager.getOrDeriveConversationKey(userId, effectiveOtherId, peerPubKey)
+            KeyManager.getOrDeriveConversationKey(
+                myUid = userId,
+                otherUid = effectiveOtherId,
+                peerPublicKeyB64 = peerPubKey,
+                expectedMyPublicKeyB64 = myPubKey,
+                vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
+                remoteVaultSupplier = { fetchRemoteKeyVault(userId) }
+            )
         } else {
             null
         }
@@ -402,7 +523,7 @@ class ChatRepository {
         val wireImage: String?
         val wireLastText: String
         if (useE2ee && sharedKey != null) {
-            val aad = E2eeCrypto.buildAad(chatId, effectiveMsgId, userId)
+            val aad = E2eeCrypto.buildAad(targetChatId, effectiveMsgId, userId)
             wireText = if (text.isNotEmpty()) E2eeCrypto.encrypt(text, sharedKey, aad) else ""
             wireImage = imageUrl?.let { E2eeCrypto.encrypt(it, sharedKey, aad) }
             wireLastText = E2eeCrypto.encrypt(previewPlain, sharedKey, aad)
@@ -430,12 +551,12 @@ class ChatRepository {
         )
         if (wireImage != null) messageData["imageUrl"] = wireImage
         if (useE2ee) {
-            messageData["encryptionVersion"] = 1
             messageData["senderPublicKey"] = myPubKey
             messageData["recipientPublicKey"] = peerPubKey
         }
 
         val lastMessageData = hashMapOf<String, Any>(
+            "id" to effectiveMsgId,
             "text" to wireLastText,
             "senderId" to userId,
             "timestamp" to timestamp,
@@ -447,26 +568,46 @@ class ChatRepository {
             lastMessageData["recipientPublicKey"] = peerPubKey
         }
 
-        val batch = db.batch()
-        batch.set(messageRef, messageData)
-
-        val updateData = mutableMapOf<String, Any>(
-            "lastMessage" to lastMessageData,
-            "lastMessageId" to effectiveMsgId,
-            "updatedAt" to timestamp,
-            "lastReadAt.$userId" to timestamp,
-            "unreadCount.$userId" to 0L
-        )
-
-        if (otherUserId.isNotEmpty() && otherUserId != userId) {
-            updateData["unreadCount.$otherUserId"] = FieldValue.increment(1)
+        if (isCreatingChat) {
+            // Firestore rules check get(.../chats/$(chatId)).data.participants on /messages,
+            // so the parent chat document must be committed before writing the first message.
+            val chatCreateData = hashMapOf<String, Any>(
+                "participants" to listOf(userId, otherUserId),
+                "unreadCount" to mapOf(userId to 0L, otherUserId to 0L),
+                "lastReadAt" to mapOf(userId to timestamp, otherUserId to timestamp),
+                "createdAt" to timestamp,
+                "updatedAt" to timestamp
+            )
+            chatRef.set(chatCreateData).await()
         }
 
-        batch.update(chatRef, updateData)
-        batch.commit().await()
+        try {
+            val batch = db.batch()
+            batch.set(messageRef, messageData)
+
+            val updateData = mutableMapOf<String, Any>(
+                "lastMessage" to lastMessageData,
+                "lastMessageId" to effectiveMsgId,
+                "updatedAt" to timestamp,
+                "lastReadAt.$userId" to timestamp,
+                "unreadCount.$userId" to 0L
+            )
+            if (otherUserId.isNotEmpty() && otherUserId != userId) {
+                updateData["unreadCount.$otherUserId"] = FieldValue.increment(1)
+            }
+            batch.update(chatRef, updateData)
+            batch.commit().await()
+        } catch (e: Exception) {
+            if (isCreatingChat) {
+                runCatching { chatRef.delete().await() }
+            }
+            throw e
+        }
+        targetChatId
     }
 
     suspend fun markMessagesAsSeen(chatId: String) = withContext(Dispatchers.IO + NonCancellable) {
+        if (chatId.isBlank() || chatId == NEW_CHAT_ID) return@withContext
         val userId = auth.currentUser?.uid ?: return@withContext
         val chatRef = db.collection("chats").document(chatId)
 
@@ -484,16 +625,9 @@ class ChatRepository {
             val unreadMap = chatDoc.get("unreadCount") as? Map<*, *>
             val unreadFromMap = parseFirestoreLong(unreadMap?.get(userId))
 
-            val previousLastReadAt = parseFlexibleTimestamp((chatDoc.get("lastReadAt") as? Map<*, *>)?.get(userId))
-                ?: parseFlexibleTimestamp(chatDoc.get("createdAt"))
-                ?: Timestamp(Date(0L))
-
             val lastMsg = chatDoc.get("lastMessage") as? Map<*, *>
-            val lastMsgTimestamp = parseFlexibleTimestamp(lastMsg?.get("timestamp"))
             val lastMessageFromOtherUnseen = lastMsg != null &&
                 lastMsg["senderId"] == otherUserId &&
-                lastMsgTimestamp != null &&
-                lastMsgTimestamp > previousLastReadAt &&
                 (lastMsg["status"] as? String ?: "sent") != "seen"
 
             // Single-field inequality avoids composite index while matching unseen messages.
@@ -508,9 +642,9 @@ class ChatRepository {
             if (!shouldFullMark) {
                 return@withContext
             }
-            val seenAt = Timestamp.now()
 
             val headerBatch = db.batch()
+            val seenAt = Timestamp.now()
             val headerUpdates = mutableMapOf<String, Any>(
                 "lastReadAt.$userId" to seenAt,
                 "unreadCount.$userId" to 0L
@@ -543,129 +677,151 @@ class ChatRepository {
         }
     }
 
-    suspend fun searchUsers(searchQuery: String): List<UserProfile> {
-        return runCatching { searchUsersOrThrow(searchQuery) }.getOrDefault(emptyList())
-    }
-
-    suspend fun searchUsersOrThrow(searchQuery: String): List<UserProfile> = coroutineScope {
-        if (searchQuery.isBlank()) return@coroutineScope emptyList()
-        val userId = auth.currentUser?.uid ?: return@coroutineScope emptyList()
-        val trimmed = searchQuery.trim()
-        val normalized = trimmed.lowercase()
-
-        val nameDeferred = async {
-            runCatching {
-                db.collection("users")
-                    .orderBy("displayNameLower")
-                    .startAt(normalized)
-                    .endAt(normalized + "\uf8ff")
-                    .limit(25)
-                    .get().await()
-                    .documents
-            }
+    fun observeDirectoryUsers(limit: Int = 300): Flow<List<UserProfile>> = callbackFlow {
+        val currentUid = auth.currentUser?.uid
+        if (currentUid == null) {
+            trySend(emptyList())
+            close()
+            return@callbackFlow
         }
-        val emailDeferred = async {
-            runCatching {
-                db.collection("users")
-                    .orderBy("emailLower")
-                    .startAt(normalized)
-                    .endAt(normalized + "\uf8ff")
-                    .limit(25)
-                    .get().await()
-                    .documents
-            }
+        directoryUsersCache?.let { cached ->
+            trySend(cached.filter { it.uid != currentUid })
         }
-        val uidDeferred = async {
-            runCatching {
-                db.collection("users")
-                    .whereEqualTo("uid", trimmed)
-                    .limit(1)
-                    .get().await()
-                    .documents
-            }
-        }
-        val docByIdDeferred = async {
-            runCatching {
-                if (trimmed.length >= 16 && !trimmed.contains(" ")) {
-                    val doc = db.collection("users").document(trimmed).get().await()
-                    if (doc.exists()) listOf(doc) else emptyList()
-                } else {
-                    emptyList()
-                }
-            }
-        }
-        val directoryDeferred = async {
-            runCatching {
-                db.collection("users")
-                    .limit(200)
-                    .get().await()
-                    .documents
-            }
-        }
-
-        val results = listOf(
-            nameDeferred.await(),
-            emailDeferred.await(),
-            uidDeferred.await(),
-            docByIdDeferred.await(),
-            directoryDeferred.await()
-        )
-
-        val anySucceeded = results.any { it.isSuccess }
-        if (!anySucceeded) {
-            val firstFailure = results.firstNotNullOfOrNull { it.exceptionOrNull() }
-            if (firstFailure != null) throw firstFailure
-        }
-
-        val dedupedProfiles = linkedMapOf<String, UserProfile>()
-        results.forEach { result ->
-            result.getOrNull().orEmpty().forEach { doc ->
-                val profile = runCatching { doc.toObject(UserProfile::class.java)?.copy(uid = doc.id) }.getOrNull()
-                if (profile != null) {
-                    profileCache[profile.uid] = profile
-                    if (profile.uid != userId && !dedupedProfiles.containsKey(profile.uid)) {
-                        dedupedProfiles[profile.uid] = profile
-                    }
-                }
-            }
-        }
-
-        rankAndFilterUsers(dedupedProfiles.values.toList(), trimmed)
-    }
-
-    suspend fun getSuggestedUsers(limit: Int = 25): List<UserProfile> {
-        val userId = auth.currentUser?.uid ?: return emptyList()
-        val snapshot = db.collection("users")
+        val listener = db.collection("users")
             .limit(limit.toLong())
-            .get()
-            .await()
-
-        return snapshot.documents
-            .mapNotNull { doc ->
-                runCatching { doc.toObject(UserProfile::class.java)?.copy(uid = doc.id) }.getOrNull()
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    Log.e("ChatRepository", "Error observing directory users", error)
+                    close(error)
+                    return@addSnapshotListener
+                }
+                val users = snapshot?.documents
+                    ?.mapNotNull { doc -> doc.toUserProfileSafe() }
+                    ?.onEach { profileCache[it.uid] = it }
+                    .orEmpty()
+                directoryUsersCache = users
+                trySend(users.filter { it.uid != currentUid })
             }
-            .onEach { profileCache[it.uid] = it }
-            .filter { it.uid != userId }
-            .sortedWith(
-                compareByDescending<UserProfile> { it.status == "online" && it.showOnlineStatus }
-                    .thenBy { it.displayName.lowercase() }
-            )
-            .also { suggestedUsersCache = it }
+        awaitClose { listener.remove() }
     }
 
     companion object {
+        const val NEW_CHAT_ID = "__new__"
         val instance: ChatRepository by lazy { ChatRepository() }
 
         private val profileCache = ConcurrentHashMap<String, UserProfile>()
         private val chatsCache = ConcurrentHashMap<String, List<Chat>>()
         private val messagesCache = ConcurrentHashMap<String, List<Message>>()
         @Volatile
-        private var suggestedUsersCache: List<UserProfile>? = null
+        private var directoryUsersCache: List<UserProfile>? = null
         private val decryptedTextCache = ConcurrentHashMap<String, String>()
         private val decryptedImageCache = ConcurrentHashMap<String, String>()
 
         private val TOKEN_SPLIT_REGEX = Regex("[^\\p{L}\\p{N}]+")
         private val NON_ALNUM_REGEX = Regex("[^\\p{L}\\p{N}]")
+
+        internal data class ChatCandidate(
+            val id: String,
+            val hasLastMessage: Boolean,
+            val activityMillis: Long
+        )
+
+        internal fun pickPreferredChatId(candidates: List<ChatCandidate>): String? =
+            candidates
+                .sortedWith(
+                    compareByDescending<ChatCandidate> { it.hasLastMessage }
+                        .thenByDescending { it.activityMillis }
+                )
+                .firstOrNull()
+                ?.id
+
+        internal fun parseLastMessage(raw: Map<*, *>?, fallbackId: String = ""): LastMessage? {
+            if (raw == null) return null
+
+            val msgId = (raw["id"] as? String)?.ifBlank { fallbackId } ?: fallbackId
+            val text = raw["text"] as? String ?: ""
+            val senderId = raw["senderId"] as? String ?: ""
+            val status = raw["status"] as? String ?: "sent"
+            val timestamp = parseFlexibleTimestamp(raw["timestamp"]) ?: Timestamp.now()
+            val senderPublicKey = raw["senderPublicKey"] as? String ?: ""
+            val recipientPublicKey = raw["recipientPublicKey"] as? String ?: ""
+
+            if (text.isBlank() && senderId.isBlank()) return null
+
+            return LastMessage(
+                id = msgId,
+                text = text,
+                senderId = senderId,
+                timestamp = timestamp,
+                status = status,
+                senderPublicKey = senderPublicKey,
+                recipientPublicKey = recipientPublicKey
+            )
+        }
+
+        private fun DocumentSnapshot.toMessageSafe(): Message? {
+            if (!exists()) return null
+            return parseMessageFromFields(id = id, data = data ?: return null)
+        }
+
+        private fun DocumentSnapshot.toUserProfileSafe(): UserProfile? {
+            if (!exists()) return null
+            return parseUserProfileFromFields(uid = id, data = data ?: return null)
+        }
+
+        internal fun parseMessageFromFields(id: String, data: Map<String, Any?>): Message? {
+            if (id.isBlank()) return null
+            return Message(
+                id = id,
+                text = data["text"] as? String ?: "",
+                senderId = data["senderId"] as? String ?: "",
+                timestamp = parseFlexibleTimestamp(data["timestamp"]) ?: Timestamp.now(),
+                status = data["status"] as? String ?: "sent",
+                imageUrl = data["imageUrl"] as? String,
+                senderPublicKey = data["senderPublicKey"] as? String ?: "",
+                recipientPublicKey = data["recipientPublicKey"] as? String ?: ""
+            )
+        }
+
+        internal fun parseUserProfileFromFields(uid: String, data: Map<String, Any?>): UserProfile? {
+            if (uid.isBlank()) return null
+            val publicKey = data["publicKey"] as? String ?: ""
+            val legacyVault = data["keyVault"] as? String ?: ""
+            val rawVaults = (data["keyVaults"] as? Map<*, *>)?.entries
+                ?.mapNotNull { (k, v) ->
+                    val pubKey = k as? String
+                    val payload = v as? String
+                    if (!pubKey.isNullOrBlank() && !payload.isNullOrBlank()) pubKey to payload else null
+                }?.toMap().orEmpty()
+            val mergedVaults = rawVaults.toMutableMap()
+            if (publicKey.isNotBlank() && legacyVault.isNotBlank() && !mergedVaults.containsKey(publicKey)) {
+                mergedVaults[publicKey] = legacyVault
+            }
+            return UserProfile(
+                uid = uid,
+                displayName = data["displayName"] as? String ?: "",
+                email = data["email"] as? String ?: "",
+                photoURL = data["photoURL"] as? String ?: "",
+                publicKey = publicKey,
+                keyVaults = mergedVaults,
+                status = data["status"] as? String ?: "offline",
+                lastSeen = parseFlexibleTimestamp(data["lastSeen"]) ?: Timestamp.now(),
+                showOnlineStatus = data["showOnlineStatus"] as? Boolean ?: true,
+                createdAt = parseFlexibleTimestamp(data["createdAt"]) ?: Timestamp.now()
+            )
+        }
+
+        private fun parseFlexibleTimestamp(value: Any?): Timestamp? {
+            return when (value) {
+                is Timestamp -> value
+                is Date -> Timestamp(value)
+                is Number -> Timestamp(Date(value.toLong()))
+                is String -> {
+                    runCatching { Timestamp(Date(Instant.parse(value).toEpochMilli())) }.getOrNull()
+                }
+                else -> null
+            }
+        }
 
         fun rankAndFilterUsers(profiles: List<UserProfile>, rawQuery: String): List<UserProfile> {
             val trimmed = rawQuery.trim()
@@ -688,8 +844,8 @@ class ChatRepository {
         internal fun scoreUserMatch(profile: UserProfile, rawQuery: String, normalizedQuery: String): Int {
             if (profile.uid == rawQuery) return 1000
 
-            val nameLower = profile.displayNameLower.ifEmpty { profile.displayName.lowercase() }.trim()
-            val emailLower = profile.emailLower.ifEmpty { profile.email.lowercase() }.trim()
+            val nameLower = profile.displayName.lowercase().trim()
+            val emailLower = profile.email.lowercase().trim()
             val emailLocal = emailLower.substringBefore("@", "")
 
             if (nameLower == normalizedQuery || emailLower == normalizedQuery || emailLocal == normalizedQuery) {
@@ -780,28 +936,44 @@ class ChatRepository {
         }
     }
 
-    suspend fun createChat(otherUserId: String): String {
-        val userId = auth.currentUser?.uid ?: throw Exception("Not authenticated")
+    suspend fun findExistingChatId(otherUserId: String): String? {
+        val userId = auth.currentUser?.uid ?: return null
+        if (otherUserId.isBlank()) return null
 
-        val existing = db.collection("chats")
+        val cachedCandidates = chatsCache[userId]
+            .orEmpty()
+            .filter { it.participants.contains(otherUserId) && it.participants.size == 2 }
+            .map {
+                ChatCandidate(
+                    id = it.id,
+                    hasLastMessage = it.lastMessage != null,
+                    activityMillis = it.lastActivityAt.toDate().time
+                )
+            }
+        pickPreferredChatId(cachedCandidates)?.let { return it }
+
+        val docs = db.collection("chats")
             .whereArrayContains("participants", userId)
             .get().await()
-            .documents.find {
+            .documents
+            .filter {
                 val participants = (it.get("participants") as? List<*>)
                     ?.mapNotNull { id -> id as? String }
                 participants?.contains(otherUserId) == true && participants.size == 2
             }
 
-        if (existing != null) return existing.id
-
-        val chatData = hashMapOf(
-            "participants" to listOf(userId, otherUserId),
-            "unreadCount" to mapOf(userId to 0L, otherUserId to 0L),
-            "lastReadAt" to mapOf(userId to com.google.firebase.Timestamp.now(), otherUserId to com.google.firebase.Timestamp.now()),
-            "createdAt" to com.google.firebase.Timestamp.now(),
-            "updatedAt" to com.google.firebase.Timestamp.now()
-        )
-        return db.collection("chats").add(chatData).await().id
+        val remoteCandidates = docs.map { doc ->
+            val lastMap = doc.get("lastMessage") as? Map<*, *>
+            val activityTs = parseFlexibleTimestamp(lastMap?.get("timestamp"))
+                ?: parseFlexibleTimestamp(doc.get("updatedAt"))
+                ?: parseFlexibleTimestamp(doc.get("createdAt"))
+            ChatCandidate(
+                id = doc.id,
+                hasLastMessage = lastMap != null,
+                activityMillis = activityTs?.toDate()?.time ?: 0L
+            )
+        }
+        return pickPreferredChatId(remoteCandidates)
     }
 
     suspend fun ensureUserDocument(user: FirebaseUser) = withContext(Dispatchers.IO + NonCancellable) {
@@ -811,21 +983,54 @@ class ChatRepository {
             val displayName = user.displayName ?: "User"
             val email = user.email ?: ""
             val now = Timestamp.now()
-            val identityKeyPair = KeyManager.getOrCreateIdentityKeyPair(user.uid)
+            val remotePub = snapshot.getString("publicKey") ?: ""
+            val remoteVault = snapshot.getString("keyVault") ?: ""
+            val remoteVaults = (snapshot.get("keyVaults") as? Map<*, *>)?.entries
+                ?.mapNotNull { (k, v) ->
+                    val pubKey = k as? String
+                    val payload = v as? String
+                    if (!pubKey.isNullOrBlank() && !payload.isNullOrBlank()) pubKey to payload else null
+                }?.toMap().orEmpty()
+
+            val identityKeyPair = KeyManager.getOrCreateIdentityKeyPair(
+                uid = user.uid,
+                vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
+                remoteVaultSupplier = {
+                    KeyManager.RemoteKeyVault(
+                        publicKey = remotePub,
+                        keyVault = remoteVaults[remotePub] ?: remoteVault,
+                        keyVaults = remoteVaults
+                    )
+                }
+            )
             val publicKeyB64 = identityKeyPair?.let { E2eeCrypto.encodePublicKey(it.public) } ?: ""
+            val wrappedVault = identityKeyPair?.let {
+                E2eeCrypto.wrapKeyPairForVault(it, user.uid, FirebaseConfig.GOOGLE_WEB_CLIENT_ID)
+            } ?: ""
 
             val userMap = mutableMapOf<String, Any>(
-                "uid" to user.uid,
                 "displayName" to displayName,
-                "displayNameLower" to displayName.lowercase(),
                 "email" to email,
-                "emailLower" to email.lowercase(),
                 "photoURL" to (user.photoUrl?.toString() ?: ""),
                 "status" to "online",
-                "lastSeen" to now
+                "lastSeen" to now,
+                "uid" to FieldValue.delete(),
+                "displayNameLower" to FieldValue.delete(),
+                "emailLower" to FieldValue.delete(),
+                "keyVault" to FieldValue.delete()
             )
-            if (publicKeyB64.isNotBlank()) {
+            val mergedVaults = remoteVaults.toMutableMap()
+            if (remotePub.isNotBlank() && remoteVault.isNotBlank() && !mergedVaults.containsKey(remotePub)) {
+                mergedVaults[remotePub] = remoteVault
+            }
+            if (publicKeyB64.isNotBlank() && wrappedVault.isNotBlank()) {
                 userMap["publicKey"] = publicKeyB64
+                if (!mergedVaults.containsKey(publicKeyB64)) {
+                    mergedVaults[publicKeyB64] = wrappedVault
+                }
+                if (mergedVaults != remoteVaults) {
+                    userMap["keyVaults"] = mergedVaults
+                }
             }
             if (!snapshot.exists()) {
                 userMap["createdAt"] = now
@@ -836,11 +1041,10 @@ class ChatRepository {
             profileCache[user.uid] = UserProfile(
                 uid = user.uid,
                 displayName = displayName,
-                displayNameLower = displayName.lowercase(),
                 email = email,
-                emailLower = email.lowercase(),
                 photoURL = user.photoUrl?.toString() ?: "",
                 publicKey = publicKeyB64.ifBlank { cached?.publicKey ?: "" },
+                keyVaults = mergedVaults,
                 status = "online",
                 showOnlineStatus = cached?.showOnlineStatus ?: (snapshot.getBoolean("showOnlineStatus") ?: true),
                 lastSeen = now
@@ -867,6 +1071,9 @@ class ChatRepository {
 
     suspend fun updateShowOnlineStatus(show: Boolean) {
         val userId = auth.currentUser?.uid ?: return
+        profileCache[userId]?.let { cached ->
+            profileCache[userId] = cached.copy(showOnlineStatus = show)
+        }
         runCatching {
             db.collection("users").document(userId).set(
                 mapOf("showOnlineStatus" to show),
@@ -878,7 +1085,7 @@ class ChatRepository {
     }
 
     fun getUserProfile(userId: String): Flow<UserProfile?> = callbackFlow {
-        if (userId.isBlank()) {
+        if (userId.isBlank() || auth.currentUser == null) {
             trySend(null)
             close()
             return@callbackFlow
@@ -887,9 +1094,7 @@ class ChatRepository {
         val listener = db.collection("users").document(userId)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) return@addSnapshotListener
-                val profile = snapshot?.let { doc ->
-                    runCatching { doc.toObject(UserProfile::class.java)?.copy(uid = doc.id) }.getOrNull()
-                }
+                val profile = snapshot?.toUserProfileSafe()
                 if (profile != null) {
                     profileCache[userId] = profile
                 }
@@ -899,6 +1104,11 @@ class ChatRepository {
     }
 
     fun getTypingStatus(chatId: String, userId: String): Flow<Boolean> = callbackFlow {
+        if (chatId.isBlank() || chatId == NEW_CHAT_ID || userId.isBlank()) {
+            trySend(false)
+            awaitClose { }
+            return@callbackFlow
+        }
         val listener = db.collection("chats").document(chatId).collection("typing").document(userId)
             .addSnapshotListener { snapshot, error ->
                 if (error != null) return@addSnapshotListener
@@ -911,6 +1121,7 @@ class ChatRepository {
     }
 
     suspend fun setTypingStatus(chatId: String, isTyping: Boolean) {
+        if (chatId.isBlank() || chatId == NEW_CHAT_ID) return
         val userId = auth.currentUser?.uid ?: return
         runCatching {
             db.collection("chats").document(chatId).collection("typing").document(userId).set(

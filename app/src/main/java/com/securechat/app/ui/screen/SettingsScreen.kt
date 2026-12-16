@@ -392,6 +392,15 @@ fun RowScope.ThemeOption(
         animationSpec = tween(200),
         label = "theme_option_bg"
     )
+    val contentColor by animateColorAsState(
+        targetValue = if (isSelected) {
+            MaterialTheme.colorScheme.onPrimaryContainer
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        animationSpec = tween(200),
+        label = "theme_option_fg"
+    )
     Surface(
         onClick = onClick,
         modifier = Modifier
@@ -411,22 +420,14 @@ fun RowScope.ThemeOption(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = if (isSelected) {
-                    MaterialTheme.colorScheme.onPrimaryContainer
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
+                tint = contentColor,
                 modifier = Modifier.size(22.dp)
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelLarge,
-                color = if (isSelected) {
-                    MaterialTheme.colorScheme.onPrimaryContainer
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
+                color = contentColor,
                 fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                 textAlign = TextAlign.Center
             )

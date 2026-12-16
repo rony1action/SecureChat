@@ -27,7 +27,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
@@ -48,8 +47,9 @@ import com.securechat.app.ui.components.EmptyState
 import com.securechat.app.ui.components.ErrorState
 import com.securechat.app.ui.components.LoadingState
 import com.securechat.app.ui.components.UserAvatarWithPresence
+import com.securechat.app.ui.components.canSeePeerPresence
+import com.securechat.app.ui.components.isPeerOnlineForViewer
 import com.securechat.app.ui.theme.SecureChatTheme
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
@@ -79,15 +79,15 @@ fun ChatListScreen(onChatClick: (Chat) -> Unit, onSettingsClick: () -> Unit) {
     var chatsRetryKey by remember { mutableIntStateOf(0) }
 
     var searchQuery by rememberSaveable { mutableStateOf("") }
-    var isSearchFocused by remember { mutableStateOf(false) }
-    var searchResults by remember { mutableStateOf<List<UserProfile>>(emptyList()) }
-    var suggestedUsers by remember {
-        mutableStateOf(repository.getCachedSuggestedUsers().orEmpty())
+    var directoryUsers by remember(currentUser?.uid) {
+        mutableStateOf(repository.getCachedDirectoryUsers().orEmpty())
     }
-    var isSearching by remember { mutableStateOf(false) }
-    var searchHasError by remember { mutableStateOf(false) }
-    var searchPermissionDenied by remember { mutableStateOf(false) }
-    var searchRetryKey by remember { mutableIntStateOf(0) }
+    var isLoadingDirectory by remember(currentUser?.uid) {
+        mutableStateOf(repository.getCachedDirectoryUsers() == null)
+    }
+    var directoryHasError by remember { mutableStateOf(false) }
+    var directoryPermissionDenied by remember { mutableStateOf(false) }
+    var directoryRetryKey by remember { mutableIntStateOf(0) }
     var isOpeningChat by remember { mutableStateOf(false) }
 
     val scope = rememberCoroutineScope()
@@ -96,7 +96,7 @@ fun ChatListScreen(onChatClick: (Chat) -> Unit, onSettingsClick: () -> Unit) {
     val snackbarHostState = remember { SnackbarHostState() }
     val openChatErrorText = stringResource(R.string.error_opening_chat)
 
-    BackHandler(enabled = searchQuery.isNotBlank() || isSearchFocused) {
+    BackHandler(enabled = searchQuery.isNotBlank()) {
         searchQuery = ""
         focusManager.clearFocus()
     }
@@ -142,54 +142,45 @@ fun ChatListScreen(onChatClick: (Chat) -> Unit, onSettingsClick: () -> Unit) {
         }
     }
 
-    LaunchedEffect(searchQuery, isSearchFocused, searchRetryKey) {
-        if (searchQuery.isNotBlank()) {
-            isSearching = true
-            searchHasError = false
-            searchPermissionDenied = false
-            delay(200)
-            try {
-                searchResults = repository.searchUsersOrThrow(searchQuery)
-                searchHasError = false
-                searchPermissionDenied = false
-            } catch (e: Exception) {
-                searchResults = emptyList()
-                searchHasError = true
-                searchPermissionDenied =
-                    (e as? FirebaseFirestoreException)?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
-            } finally {
-                isSearching = false
-            }
-            } else if (isSearchFocused) {
-            if (suggestedUsers.isEmpty()) {
-                isSearching = true
-            }
-            searchHasError = false
-            searchPermissionDenied = false
-            try {
-                suggestedUsers = repository.getSuggestedUsers()
-                searchHasError = false
-                searchPermissionDenied = false
-            } catch (e: Exception) {
-                suggestedUsers = emptyList()
-                searchHasError = true
-                searchPermissionDenied =
-                    (e as? FirebaseFirestoreException)?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
-            } finally {
-                isSearching = false
-            }
-        } else {
-            isSearching = false
-            searchHasError = false
-            searchPermissionDenied = false
-            searchResults = emptyList()
+    LaunchedEffect(currentUser?.uid, directoryRetryKey) {
+        val uid = currentUser?.uid
+        if (uid == null) {
+            directoryUsers = emptyList()
+            isLoadingDirectory = false
+            directoryHasError = false
+            directoryPermissionDenied = false
+            return@LaunchedEffect
         }
+        if (directoryUsers.isEmpty()) {
+            isLoadingDirectory = true
+        }
+        directoryHasError = false
+        directoryPermissionDenied = false
+        repository.observeDirectoryUsers()
+            .catch { e ->
+                isLoadingDirectory = false
+                if (directoryUsers.isEmpty()) {
+                    directoryHasError = true
+                    directoryPermissionDenied =
+                        (e as? FirebaseFirestoreException)?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+                }
+            }
+            .collectLatest { users ->
+                directoryUsers = users
+                isLoadingDirectory = false
+                directoryHasError = false
+                directoryPermissionDenied = false
+            }
     }
 
     val currentUid = currentUser?.uid ?: ""
-    val displayedDirectoryUsers = remember(searchQuery, searchResults, suggestedUsers, currentUid) {
-        val raw = if (searchQuery.isNotBlank()) searchResults else suggestedUsers
-        raw.filter { it.uid != currentUid }
+    val displayedDirectoryUsers = remember(searchQuery, directoryUsers, currentUid) {
+        if (searchQuery.isBlank()) {
+            emptyList()
+        } else {
+            ChatRepository.rankAndFilterUsers(directoryUsers, searchQuery)
+                .filter { it.uid != currentUid }
+        }
     }
 
     val profileName = currentUserProfile?.displayName?.ifBlank { null }
@@ -299,7 +290,6 @@ fun ChatListScreen(onChatClick: (Chat) -> Unit, onSettingsClick: () -> Unit) {
                                         onValueChange = { searchQuery = it },
                                         modifier = Modifier
                                             .weight(1f)
-                                            .onFocusChanged { isSearchFocused = it.isFocused }
                                             .padding(vertical = 10.dp)
                                             .semantics { contentDescription = searchFieldCd },
                                         singleLine = true,
@@ -358,83 +348,59 @@ fun ChatListScreen(onChatClick: (Chat) -> Unit, onSettingsClick: () -> Unit) {
                     .fillMaxSize()
             ) {
                 AnimatedContent(
-                    targetState = searchQuery.isNotBlank() || isSearchFocused,
+                    targetState = searchQuery.isNotBlank(),
                     transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
                     label = "chat_list_search_switch"
                 ) { inSearchMode ->
                     if (inSearchMode) {
-                        LazyColumn(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .consumeWindowInsets(innerPadding)
-                                .imePadding(),
-                            contentPadding = PaddingValues(
-                                top = innerPadding.calculateTopPadding() + 8.dp,
-                                bottom = innerPadding.calculateBottomPadding() + 16.dp
-                            )
-                        ) {
-                            item(key = "search_header", contentType = "section_header") {
-                                SectionHeader(
-                                    stringResource(
-                                        when {
-                                            isSearching -> R.string.section_searching
-                                            searchQuery.isNotBlank() -> R.string.section_search_results
-                                            else -> R.string.section_suggested_people
-                                        }
-                                    )
+                        when {
+                            isLoadingDirectory && directoryUsers.isEmpty() -> {
+                                LoadingState(
+                                    message = stringResource(R.string.section_searching),
+                                    modifier = Modifier
+                                        .padding(innerPadding)
+                                        .imePadding()
                                 )
                             }
-
-                            when {
-                                isSearching -> {
-                                    item(key = "searching_indicator", contentType = "loading") {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(vertical = 32.dp),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(24.dp),
-                                                strokeWidth = 2.dp,
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
+                            directoryHasError && directoryUsers.isEmpty() -> {
+                                ErrorState(
+                                    message = stringResource(
+                                        if (directoryPermissionDenied) {
+                                            R.string.error_searching_users_permission
+                                        } else {
+                                            R.string.error_searching_users
                                         }
+                                    ),
+                                    onRetry = { directoryRetryKey++ },
+                                    modifier = Modifier
+                                        .padding(innerPadding)
+                                        .imePadding()
+                                )
+                            }
+                            displayedDirectoryUsers.isEmpty() -> {
+                                EmptyState(
+                                    icon = Icons.Default.Search,
+                                    title = stringResource(R.string.empty_search_results),
+                                    subtitle = stringResource(R.string.empty_search_subtitle),
+                                    modifier = Modifier
+                                        .padding(innerPadding)
+                                        .imePadding()
+                                )
+                            }
+                            else -> {
+                                LazyColumn(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .consumeWindowInsets(innerPadding)
+                                        .imePadding(),
+                                    contentPadding = PaddingValues(
+                                        top = innerPadding.calculateTopPadding() + 8.dp,
+                                        bottom = innerPadding.calculateBottomPadding() + 16.dp
+                                    )
+                                ) {
+                                    item(key = "search_header", contentType = "section_header") {
+                                        SectionHeader(stringResource(R.string.section_search_results))
                                     }
-                                }
-                                searchHasError -> {
-                                    item(key = "search_error", contentType = "error") {
-                                        ErrorState(
-                                            message = stringResource(
-                                                if (searchPermissionDenied) {
-                                                    R.string.error_searching_users_permission
-                                                } else {
-                                                    R.string.error_searching_users
-                                                }
-                                            ),
-                                            fillMaxSize = false,
-                                            onRetry = { searchRetryKey++ },
-                                            modifier = Modifier.padding(top = 24.dp)
-                                        )
-                                    }
-                                }
-                                displayedDirectoryUsers.isEmpty() -> {
-                                    item(key = "search_empty", contentType = "empty") {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(vertical = 32.dp),
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text(
-                                                text = stringResource(R.string.empty_search_results),
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    }
-                                }
-                                else -> {
                                     items(
                                         items = displayedDirectoryUsers,
                                         key = { it.uid },
@@ -449,7 +415,8 @@ fun ChatListScreen(onChatClick: (Chat) -> Unit, onSettingsClick: () -> Unit) {
                                                     isOpeningChat = true
                                                     scope.launch {
                                                         try {
-                                                            val chatId = repository.createChat(user.uid)
+                                                            val chatId = repository.findExistingChatId(user.uid)
+                                                                ?: ChatRepository.NEW_CHAT_ID
                                                             onChatClick(
                                                                 Chat(
                                                                     id = chatId,
@@ -523,6 +490,7 @@ fun ChatListScreen(onChatClick: (Chat) -> Unit, onSettingsClick: () -> Unit) {
                                                 ChatListItem(
                                                     chat = chat,
                                                     currentUserId = currentUid,
+                                                    viewerCanSeePresence = isVisible,
                                                     repository = repository,
                                                     onClick = { onChatClick(chat) }
                                                 )
@@ -555,7 +523,6 @@ fun UserListItem(
     enabled: Boolean = true,
     onClick: () -> Unit
 ) {
-    val isOnline = user.status == "online" && user.showOnlineStatus
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -570,22 +537,28 @@ fun UserListItem(
             photoUrl = user.photoURL,
             email = user.email,
             displayName = user.displayName,
-            isOnline = isOnline,
+            isOnline = false,
             size = 48.dp,
-            showPresenceDot = isOnline
+            showPresenceDot = false
         )
         Spacer(modifier = Modifier.width(12.dp))
-        Column {
+        Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = user.displayName,
                 style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
-            Text(
-                text = user.email,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            if (user.email.isNotBlank()) {
+                Text(
+                    text = user.email,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
@@ -594,6 +567,7 @@ fun UserListItem(
 fun ChatListItem(
     chat: Chat,
     currentUserId: String,
+    viewerCanSeePresence: Boolean = true,
     repository: ChatRepository,
     onClick: () -> Unit
 ) {
@@ -619,20 +593,31 @@ fun ChatListItem(
         }
     }
 
-    val isOnline = otherUser?.status == "online" && otherUser?.showOnlineStatus != false
-    val displayName = otherUser?.displayName?.ifBlank { null } ?: otherUserId
+    val canSeePeer = canSeePeerPresence(viewerCanSeePresence, otherUser)
+    val isOnline = isPeerOnlineForViewer(viewerCanSeePresence, otherUser)
+    val displayName = otherUser?.displayName?.ifBlank { null }
+        ?: if (otherUser == null && otherUserId != unknownLabel) {
+            stringResource(R.string.label_loading)
+        } else {
+            unknownLabel
+        }
     val lastMsg = chat.lastMessage
+    val lastMessageText = when {
+        lastMsg == null -> stringResource(R.string.label_no_messages_yet)
+        lastMsg.isDecryptionFailed -> stringResource(R.string.label_decryption_failed)
+        else -> lastMsg.text
+    }
 
     ChatListRow(
         displayName = displayName,
         photoUrl = otherUser?.photoURL,
         email = otherUser?.email,
         isOnline = isOnline,
-        timestampText = formatTimestampShort(chat.updatedAt),
-        lastMessageText = lastMsg?.text ?: stringResource(R.string.label_no_messages_yet),
+        timestampText = formatTimestampShort(chat.lastActivityAt),
+        lastMessageText = lastMessageText,
         isLastMessageFromMe = lastMsg?.senderId == currentUserId,
         isLastMessageSeen = lastMsg?.status == "seen",
-        isTyping = isTyping,
+        isTyping = isTyping && canSeePeer,
         unreadCount = unreadCount,
         onClick = onClick
     )

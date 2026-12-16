@@ -26,6 +26,7 @@ import com.securechat.app.data.model.Message
 import com.securechat.app.data.model.UserProfile
 import com.securechat.app.ui.screen.ChatWindowContent
 import com.securechat.app.ui.screen.SettingsScreenContent
+import com.securechat.app.ui.screen.UserListItem
 import com.securechat.app.ui.theme.SecureChatTheme
 import com.securechat.app.ui.theme.ThemeSelection
 import com.securechat.app.util.ImageUtils
@@ -96,8 +97,7 @@ class SecureChatUiTest {
                                 text = trimmed,
                                 senderId = "uid_alice",
                                 timestamp = Timestamp(Date()),
-                                status = "sent",
-                                encrypted = true
+                                status = "sent"
                             )
                         }
                     },
@@ -138,8 +138,7 @@ class SecureChatUiTest {
                             text = "Plain bubble text",
                             senderId = "uid_bob",
                             timestamp = Timestamp(Date()),
-                            status = "seen",
-                            encrypted = true
+                            status = "seen"
                         )
                     ),
                     pendingMessages = emptyList(),
@@ -236,8 +235,7 @@ class SecureChatUiTest {
                                 senderId = "uid_alice",
                                 timestamp = Timestamp(Date()),
                                 status = "sent",
-                                imageUrl = img,
-                                encrypted = true
+                                imageUrl = img
                             )
                         }
                     },
@@ -288,5 +286,95 @@ class SecureChatUiTest {
         composeRule.onNodeWithText("End-to-End Encryption").assertDoesNotExist()
         composeRule.onNodeWithText("Log out").performClick()
         composeRule.onNodeWithText("Log out of SecureChat?").assertIsDisplayed()
+    }
+
+    @Test
+    fun invisibleModeHidesPeerPresenceAndVisibleModeShowsLastSeenInChat() {
+        val viewerShowOnline = mutableStateOf(false)
+        val fiveMinsAgo = Timestamp(Date(System.currentTimeMillis() - 5 * 60_000L))
+        val peerState = mutableStateOf(
+            UserProfile(
+                uid = "uid_bob",
+                displayName = "Bob",
+                email = "bob@example.com",
+                status = "online",
+                showOnlineStatus = true,
+                lastSeen = Timestamp(Date())
+            )
+        )
+
+        composeRule.setContent {
+            SecureChatTheme(forcedSelection = ThemeSelection.LIGHT) {
+                val snackbarHostState = remember { SnackbarHostState() }
+                ChatWindowContent(
+                    chatId = "chat_presence",
+                    otherUserId = "uid_bob",
+                    currentUserId = "uid_alice",
+                    otherUser = peerState.value,
+                    isOtherTyping = false,
+                    viewerShowOnline = viewerShowOnline.value,
+                    messages = emptyList(),
+                    pendingMessages = emptyList(),
+                    isLoadingMessages = false,
+                    messagesError = false,
+                    text = "",
+                    onTextChange = {},
+                    selectedImageModel = null,
+                    onRemoveImage = {},
+                    showEmojiPicker = false,
+                    onShowEmojiPickerChange = {},
+                    viewingImage = null,
+                    onViewingImageChange = {},
+                    isSending = false,
+                    isCompressingImage = false,
+                    snackbarHostState = snackbarHostState,
+                    onBackClick = {},
+                    onRetryLoadMessages = {},
+                    onPickImageClick = {},
+                    onSendMessage = {},
+                    onRetryFailedMessage = {}
+                )
+            }
+        }
+
+        // Invisible mode: hides peer Online status and shows empty chat card
+        composeRule.onNodeWithText("Online").assertDoesNotExist()
+        composeRule.onNodeWithText("Say hello").assertIsDisplayed()
+
+        // Visible mode: reveals peer Online, and when peer goes offline reveals relative Last seen time
+        composeRule.runOnUiThread { viewerShowOnline.value = true }
+        composeRule.onNodeWithText("Online").assertIsDisplayed()
+
+        composeRule.runOnUiThread {
+            peerState.value = peerState.value.copy(status = "offline", lastSeen = fiveMinsAgo)
+        }
+        composeRule.onNodeWithText("Last seen 5 min ago").assertIsDisplayed()
+    }
+
+    @Test
+    fun searchUserRowShowsOnlyNameAndEmail() {
+        val fiveMinsAgo = Timestamp(Date(System.currentTimeMillis() - 5 * 60_000L))
+        val peer = UserProfile(
+            uid = "uid_carol",
+            displayName = "Carol",
+            email = "carol@example.com",
+            status = "offline",
+            showOnlineStatus = true,
+            lastSeen = fiveMinsAgo
+        )
+
+        composeRule.setContent {
+            SecureChatTheme(forcedSelection = ThemeSelection.LIGHT) {
+                UserListItem(
+                    user = peer,
+                    onClick = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Carol").assertIsDisplayed()
+        composeRule.onNodeWithText("carol@example.com").assertIsDisplayed()
+        composeRule.onNodeWithText("Last seen 5 min ago", substring = true).assertDoesNotExist()
+        composeRule.onNodeWithText("Online").assertDoesNotExist()
     }
 }

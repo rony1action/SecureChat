@@ -1,5 +1,12 @@
 package com.securechat.app.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -12,6 +19,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -51,20 +59,20 @@ fun UserAvatarWithPresence(
             modifier = Modifier
                 .fillMaxSize()
                 .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                .background(MaterialTheme.colorScheme.primaryContainer),
             contentAlignment = Alignment.Center
         ) {
             if (initial != null) {
                 Text(
                     text = initial,
                     style = if (size >= 80.dp) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
                 )
             } else {
                 Icon(
                     imageVector = Icons.Default.Person,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
                     modifier = Modifier.size(size * 0.5f)
                 )
             }
@@ -79,20 +87,29 @@ fun UserAvatarWithPresence(
             }
         }
 
-        if (showPresenceDot) {
-            val resolvedDotColor = presenceDotColor ?: if (isOnline) {
-                SecureChatTheme.colors.online
-            } else {
-                SecureChatTheme.colors.offline
-            }
+        val targetDotColor = presenceDotColor ?: if (isOnline) {
+            SecureChatTheme.colors.online
+        } else {
+            SecureChatTheme.colors.offline
+        }
+        val animatedDotColor by animateColorAsState(
+            targetValue = targetDotColor,
+            animationSpec = tween(200),
+            label = "presence_dot_color"
+        )
 
+        AnimatedVisibility(
+            visible = showPresenceDot,
+            enter = scaleIn(tween(160)) + fadeIn(tween(160)),
+            exit = scaleOut(tween(120)) + fadeOut(tween(120)),
+            modifier = Modifier.align(Alignment.BottomEnd)
+        ) {
             Box(
                 modifier = Modifier
                     .size(dotSize)
-                    .align(Alignment.BottomEnd)
                     .background(MaterialTheme.colorScheme.surface, CircleShape)
                     .padding(2.dp)
-                    .background(resolvedDotColor, CircleShape)
+                    .background(animatedDotColor, CircleShape)
             )
         }
     }

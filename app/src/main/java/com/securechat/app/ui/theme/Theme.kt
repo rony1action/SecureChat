@@ -7,9 +7,9 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
@@ -30,8 +30,15 @@ enum class ThemeSelection {
 
 @Immutable
 data class SecureChatColors(
+    val isDark: Boolean,
     val online: Color,
     val offline: Color,
+    val telegramHeader: Color,
+    val onTelegramHeader: Color,
+    val onTelegramHeaderMuted: Color,
+    val chatWallpaper: Color,
+    val datePillBg: Color,
+    val datePillText: Color,
     val outgoingBubble: Color,
     val onOutgoingBubble: Color,
     val outgoingBubbleMeta: Color,
@@ -52,16 +59,23 @@ class ThemeController(
 
 val LocalSecureChatColors = staticCompositionLocalOf {
     SecureChatColors(
+        isDark = false,
         online = LightOnline,
         offline = LightOnSurfaceVariant,
-        outgoingBubble = BlueLightPrimary,
-        onOutgoingBubble = Color.White,
-        outgoingBubbleMeta = Color.White.copy(alpha = 0.88f),
-        outgoingSeenTick = Color.White,
+        telegramHeader = TelegramLightHeader,
+        onTelegramHeader = TelegramLightOnHeader,
+        onTelegramHeaderMuted = TelegramLightOnHeaderMuted,
+        chatWallpaper = TelegramLightWallpaper,
+        datePillBg = TelegramLightDatePill,
+        datePillText = Color.White,
+        outgoingBubble = TelegramLightOutgoing,
+        onOutgoingBubble = TelegramLightOnOutgoing,
+        outgoingBubbleMeta = TelegramLightOutgoingMeta,
+        outgoingSeenTick = TelegramLightSeenTick,
         incomingBubble = LightSurface,
         onIncomingBubble = LightOnSurface,
-        unreadHighlight = BlueLightContainer.copy(alpha = 0.35f),
-        patternTint = LightOnSurface.copy(alpha = 0.04f),
+        unreadHighlight = BlueLightContainer.copy(alpha = 0.22f),
+        patternTint = TelegramLightHeader.copy(alpha = 0.10f),
         overlayScrim = DarkScrim.copy(alpha = 0.92f),
         onOverlayScrim = Color.White
     )
@@ -72,31 +86,45 @@ val LocalThemeController = compositionLocalOf {
 }
 
 private val LightExtendedColors = SecureChatColors(
+    isDark = false,
     online = LightOnline,
     offline = LightOnSurfaceVariant,
-    outgoingBubble = BlueLightPrimary,
-    onOutgoingBubble = Color.White,
-    outgoingBubbleMeta = Color.White.copy(alpha = 0.88f),
-    outgoingSeenTick = Color.White,
+    telegramHeader = TelegramLightHeader,
+    onTelegramHeader = TelegramLightOnHeader,
+    onTelegramHeaderMuted = TelegramLightOnHeaderMuted,
+    chatWallpaper = TelegramLightWallpaper,
+    datePillBg = TelegramLightDatePill,
+    datePillText = Color.White,
+    outgoingBubble = TelegramLightOutgoing,
+    onOutgoingBubble = TelegramLightOnOutgoing,
+    outgoingBubbleMeta = TelegramLightOutgoingMeta,
+    outgoingSeenTick = TelegramLightSeenTick,
     incomingBubble = LightSurface,
     onIncomingBubble = LightOnSurface,
     unreadHighlight = BlueLightContainer.copy(alpha = 0.22f),
-    patternTint = LightOnSurface.copy(alpha = 0.04f),
+    patternTint = TelegramLightHeader.copy(alpha = 0.10f),
     overlayScrim = DarkScrim.copy(alpha = 0.92f),
     onOverlayScrim = Color.White
 )
 
 private val DarkExtendedColors = SecureChatColors(
+    isDark = true,
     online = DarkOnline,
     offline = DarkOnSurfaceVariant,
-    outgoingBubble = BlueDarkContainer,
-    onOutgoingBubble = BlueDarkOnContainer,
-    outgoingBubbleMeta = BlueDarkOnContainer.copy(alpha = 0.85f),
-    outgoingSeenTick = BlueDarkPrimary,
-    incomingBubble = DarkSurface,
+    telegramHeader = TelegramDarkHeader,
+    onTelegramHeader = TelegramDarkOnHeader,
+    onTelegramHeaderMuted = TelegramDarkOnHeaderMuted,
+    chatWallpaper = TelegramDarkWallpaper,
+    datePillBg = TelegramDarkDatePill,
+    datePillText = DarkOnSurface,
+    outgoingBubble = TelegramDarkOutgoing,
+    onOutgoingBubble = TelegramDarkOnOutgoing,
+    outgoingBubbleMeta = TelegramDarkOutgoingMeta,
+    outgoingSeenTick = TelegramDarkSeenTick,
+    incomingBubble = TelegramDarkIncoming,
     onIncomingBubble = DarkOnSurface,
     unreadHighlight = BlueDarkContainer.copy(alpha = 0.26f),
-    patternTint = DarkOnSurface.copy(alpha = 0.05f),
+    patternTint = BlueDarkPrimary.copy(alpha = 0.05f),
     overlayScrim = DarkScrim.copy(alpha = 0.94f),
     onOverlayScrim = DarkOnSurface
 )
@@ -202,11 +230,12 @@ fun SecureChatTheme(
     }
 
     if (!view.isInEditMode) {
-        SideEffect {
-            val window = (view.context as? Activity)?.window ?: return@SideEffect
-            val controller = WindowCompat.getInsetsController(window, view)
-            controller.isAppearanceLightStatusBars = !darkTheme
-            controller.isAppearanceLightNavigationBars = !darkTheme
+        DisposableEffect(darkTheme) {
+            val window = (view.context as? Activity)?.window
+            val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+            controller?.isAppearanceLightStatusBars = !darkTheme
+            controller?.isAppearanceLightNavigationBars = !darkTheme
+            onDispose {}
         }
     }
 
@@ -226,5 +255,21 @@ fun SecureChatTheme(
             shapes = SecureChatShapes,
             content = content
         )
+    }
+}
+
+@Composable
+fun TelegramSystemStatusBar(lightIcons: Boolean) {
+    val view = LocalView.current
+    val defaultLightStatusBars = !SecureChatTheme.colors.isDark
+    if (!view.isInEditMode) {
+        DisposableEffect(lightIcons, defaultLightStatusBars) {
+            val window = (view.context as? Activity)?.window
+            val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+            controller?.isAppearanceLightStatusBars = !lightIcons
+            onDispose {
+                controller?.isAppearanceLightStatusBars = defaultLightStatusBars
+            }
+        }
     }
 }

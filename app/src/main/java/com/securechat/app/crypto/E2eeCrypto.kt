@@ -25,6 +25,7 @@ import javax.crypto.spec.SecretKeySpec
  */
 object E2eeCrypto {
     const val E2EE_PREFIX = "e2ee:v1:"
+    const val VAULT_PREFIX = "vlt:v1:"
     private const val CURVE_NAME = "secp256r1"
     private const val GCM_IV_BYTES = 12
     private const val GCM_TAG_BITS = 128
@@ -127,13 +128,69 @@ object E2eeCrypto {
     }
 
     /**
-     * Produces a short 16-digit identity key fingerprint for the user's Settings card.
+     * Produces a short 16-digit identity key fingerprint for display if needed.
      */
     fun computeKeyFingerprint(publicKey: String?): String? {
         val trimmed = publicKey?.trim()?.takeIf { it.isNotEmpty() } ?: return null
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(trimmed.toByteArray(StandardCharsets.UTF_8))
         return formatNumericDigest(digest, groups = 4)
+    }
+
+    /**
+     * Encrypts an EC identity KeyPair into a portable UID-bound AES-256-GCM vault envelope
+     * so additional devices or app reinstalls for the same user can recover their identity key.
+     */
+    fun wrapKeyPairForVault(keyPair: KeyPair, uid: String, vaultContext: String): String {
+        val pubB64 = encodePublicKey(keyPair.public)
+        val wrappingKey = deriveVaultWrappingKey(uid, vaultContext)
+        val aad = "vault|$uid|$pubB64".toByteArray(StandardCharsets.UTF_8)
+        val iv = ByteArray(GCM_IV_BYTES).also { secureRandom.nextBytes(it) }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, wrappingKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+        cipher.updateAAD(aad)
+        val privBytes = encodePrivateKey(keyPair.private)
+        val ciphertext = cipher.doFinal(privBytes)
+        privBytes.fill(0)
+
+        val encoder = Base64.getUrlEncoder().withoutPadding()
+        return VAULT_PREFIX + encoder.encodeToString(iv) + ":" + encoder.encodeToString(ciphertext)
+    }
+
+    fun unwrapKeyPairFromVault(
+        publicKeyB64: String,
+        vaultPayload: String,
+        uid: String,
+        vaultContext: String
+    ): KeyPair? = runCatching {
+        if (publicKeyB64.isBlank() || !vaultPayload.startsWith(VAULT_PREFIX)) return@runCatching null
+        val body = vaultPayload.removePrefix(VAULT_PREFIX)
+        val sep = body.indexOf(':')
+        if (sep <= 0 || sep >= body.length - 1) return@runCatching null
+
+        val iv = decodeFlexibleBase64(body.substring(0, sep))
+        val ciphertext = decodeFlexibleBase64(body.substring(sep + 1))
+        if (iv.size != GCM_IV_BYTES) return@runCatching null
+
+        val wrappingKey = deriveVaultWrappingKey(uid, vaultContext)
+        val aad = "vault|$uid|$publicKeyB64".toByteArray(StandardCharsets.UTF_8)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, wrappingKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+        cipher.updateAAD(aad)
+        val privBytes = cipher.doFinal(ciphertext)
+
+        val pubKey = decodePublicKey(publicKeyB64) ?: return@runCatching null
+        val privKey = decodePrivateKey(privBytes) ?: return@runCatching null
+        privBytes.fill(0)
+        KeyPair(pubKey, privKey)
+    }.getOrNull()
+
+    private fun deriveVaultWrappingKey(uid: String, vaultContext: String): SecretKey {
+        val ikm = "$uid|$vaultContext".toByteArray(StandardCharsets.UTF_8)
+        val info = "SecureChat-KeyVault-v1|$uid".toByteArray(StandardCharsets.UTF_8)
+        val keyBytes = hkdfSha256(ikm = ikm, salt = HKDF_SALT, info = info, length = AES_KEY_BYTES)
+        ikm.fill(0)
+        return SecretKeySpec(keyBytes, "AES")
     }
 
     private fun formatNumericDigest(digest: ByteArray, groups: Int): String {

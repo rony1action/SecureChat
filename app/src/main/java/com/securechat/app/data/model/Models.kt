@@ -4,43 +4,47 @@ import com.google.firebase.Timestamp
 import com.google.firebase.firestore.Exclude
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.PropertyName
+import com.securechat.app.crypto.E2eeCrypto
 
 @IgnoreExtraProperties
 data class UserProfile(
     val uid: String = "",
     val displayName: String = "",
     val email: String = "",
-    val displayNameLower: String = "",
-    val emailLower: String = "",
     @get:PropertyName("photoURL")
     @set:PropertyName("photoURL")
     var photoURL: String = "",
     val publicKey: String = "",
+    val keyVaults: Map<String, String> = emptyMap(),
     val status: String = "offline",
     val lastSeen: Timestamp = Timestamp.now(),
     val showOnlineStatus: Boolean = true,
     val createdAt: Timestamp = Timestamp.now()
 )
 
+@IgnoreExtraProperties
 data class Chat(
     val id: String = "",
     val participants: List<String> = emptyList(),
     val lastMessage: LastMessage? = null,
-    val lastMessageId: String = "",
     val unreadCount: Map<String, Long> = emptyMap(),
-    val updatedAt: Timestamp = Timestamp.now(),
     val createdAt: Timestamp = Timestamp.now()
-)
+) {
+    @get:Exclude
+    val lastActivityAt: Timestamp
+        get() = lastMessage?.timestamp ?: createdAt
+}
 
 @IgnoreExtraProperties
 data class LastMessage(
+    val id: String = "",
     val text: String = "",
     val senderId: String = "",
     val timestamp: Timestamp = Timestamp.now(),
     val status: String = "sent",
-    val encrypted: Boolean = false,
     val senderPublicKey: String = "",
-    val recipientPublicKey: String = ""
+    val recipientPublicKey: String = "",
+    @get:Exclude val isDecryptionFailed: Boolean = false
 )
 
 @IgnoreExtraProperties
@@ -51,12 +55,14 @@ data class Message(
     val timestamp: Timestamp = Timestamp.now(),
     val status: String = "sent",
     val imageUrl: String? = null,
-    val encrypted: Boolean = false,
-    val encryptionVersion: Int = 0,
     val senderPublicKey: String = "",
     val recipientPublicKey: String = "",
     @get:Exclude val isDecryptionFailed: Boolean = false
-)
+) {
+    @get:Exclude
+    val isEncrypted: Boolean
+        get() = E2eeCrypto.isCiphertext(text) || E2eeCrypto.isCiphertext(imageUrl)
+}
 
 data class TypingStatus(
     @get:PropertyName("isTyping")

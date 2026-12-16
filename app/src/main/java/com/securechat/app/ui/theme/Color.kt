@@ -44,4 +44,26 @@ val DarkErrorContainer = Color(0xFF7F1D1D)
 val DarkOnErrorContainer = Color(0xFFFEE2E2) // 8.20:1 on DarkErrorContainer
 val DarkOnline = Color(0xFF4ADE80) // 9.35:1 on DarkSurface
 
+// Conversation-only Telegram tokens
+val TelegramLightHeader = Color(0xFF4A769B)
+val TelegramLightOnHeader = Color(0xFFFFFFFF)
+val TelegramLightOnHeaderMuted = Color(0xFFE2EEF8)
+val TelegramLightWallpaper = Color(0xFFD5E1ED)
+val TelegramLightOutgoing = Color(0xFFEEFFDE)
+val TelegramLightOnOutgoing = Color(0xFF111827)
+val TelegramLightOutgoingMeta = Color(0xFF3E7B3B)
+val TelegramLightSeenTick = Color(0xFF2E8B3B)
+val TelegramLightDatePill = Color(0x94354B5E)
+
+val TelegramDarkHeader = Color(0xFF1D2733)
+val TelegramDarkOnHeader = Color(0xFFEAF1F8)
+val TelegramDarkOnHeaderMuted = Color(0xFF9AB0C6)
+val TelegramDarkWallpaper = Color(0xFF0E1621)
+val TelegramDarkOutgoing = Color(0xFF2B5278)
+val TelegramDarkOnOutgoing = Color(0xFFF1F5F9)
+val TelegramDarkOutgoingMeta = Color(0xFFA6C8EA)
+val TelegramDarkSeenTick = Color(0xFF7CC4FA)
+val TelegramDarkIncoming = Color(0xFF182533)
+val TelegramDarkDatePill = Color(0xA61A2734)
+
 val DarkScrim = Color(0xFF000000)

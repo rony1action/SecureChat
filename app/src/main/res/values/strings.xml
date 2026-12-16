@@ -22,6 +22,11 @@
     <string name="status_online">Online</string>
     <string name="status_offline">Offline</string>
     <string name="status_invisible">Invisible</string>
+    <string name="last_seen_just_now">Last seen just now</string>
+    <string name="last_seen_minutes">Last seen %1$d min ago</string>
+    <string name="last_seen_hours">Last seen %1$d hr ago</string>
+    <string name="last_seen_yesterday">Last seen yesterday</string>
+    <string name="last_seen_date">Last seen %1$s</string>
     <string name="cd_user_avatar">%1$s avatar</string>
     <string name="cd_presence_online">%1$s, online</string>
     <string name="cd_presence_offline">%1$s, offline</string>
@@ -34,6 +39,7 @@
     <string name="section_search_results">Search results</string>
     <string name="section_suggested_people">People</string>
     <string name="empty_search_results">No users found</string>
+    <string name="empty_search_subtitle">Try searching by name or email address.</string>
     <string name="error_searching_users">Could not search users. Tap retry to try again.</string>
     <string name="error_searching_users_permission">Cannot search people: Firestore rules for /users deny read access.</string>
     <string name="empty_chats_title">No chats yet</string>
@@ -59,7 +65,7 @@
     <string name="cd_toggle_emoji">Toggle emoji panel</string>
     <string name="cd_show_keyboard">Show keyboard</string>
     <string name="cd_attach_image">Attach image</string>
-    <string name="composer_placeholder">Type a message…</string>
+    <string name="composer_placeholder">Message</string>
     <string name="cd_send_message">Send message</string>
     <string name="cd_fullscreen_image">Fullscreen message image</string>
     <string name="cd_message_image">Message image</string>
@@ -77,6 +83,8 @@
     <string name="empty_thread_title">Say hello</string>
     <string name="empty_thread_subtitle">Send a message or photo to start the conversation.</string>
     <string name="error_loading_messages">Could not load messages.</string>
+    <string name="error_sending_message">Could not send message. Tap the bubble to retry.</string>
+    <string name="error_sending_permission">Cannot send message: Firestore rules denied write access.</string>
     <string name="error_image_processing">Could not process selected image.</string>
     <string name="label_message_copied">Message copied</string>
     <string name="label_scroll_unread_new">New messages</string>
