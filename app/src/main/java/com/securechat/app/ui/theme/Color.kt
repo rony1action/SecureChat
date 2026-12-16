@@ -2,21 +2,46 @@ package com.securechat.app.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-val PrimaryBlue = Color(0xFF3B82F6)
-val PrimaryBlueHover = Color(0xFF2563EB)
-val DarkBg = Color(0xFF0E1621)
-val DarkSurface = Color(0xFF17212B)
-val DarkSurfaceHover = Color(0xFF242F3D)
-val DarkBorder = Color(0x33000000)
+// Light palette tokens (WCAG 2.1 verified in DESIGN.md)
+val BlueLightPrimary = Color(0xFF2563EB) // 5.17:1 with White
+val BlueLightLink = Color(0xFF1D4ED8) // 6.70:1 on White
+val BlueLightContainer = Color(0xFFDBEAFE)
+val BlueLightOnContainer = Color(0xFF1E3A8A) // 8.49:1 on BlueLightContainer
 
-val Slate50 = Color(0xFFF8FAFC)
-val Slate100 = Color(0xFFF1F5F9)
-val Slate200 = Color(0xFFE2E8F0)
-val Slate300 = Color(0xFFCBD5E1)
-val Slate400 = Color(0xFF94A3B8)
-val Slate500 = Color(0xFF64748B)
-val Slate600 = Color(0xFF475569)
-val Slate700 = Color(0xFF334155)
-val Slate800 = Color(0xFF1E293B)
-val Slate900 = Color(0xFF0F172A)
-val Slate950 = Color(0xFF020617)
+val LightBackground = Color(0xFFF8FAFC)
+val LightSurface = Color(0xFFFFFFFF)
+val LightSurfaceLow = Color(0xFFF8FAFC)
+val LightSurfaceContainer = Color(0xFFF1F5F9)
+val LightSurfaceHigh = Color(0xFFE2E8F0)
+val LightOnSurface = Color(0xFF0F172A) // 17.85:1 on White
+val LightOnSurfaceVariant = Color(0xFF475569) // 7.58:1 on White, 6.92:1 on SurfaceContainer
+val LightOutline = Color(0xFF64748B) // 4.76:1 on White
+val LightOutlineVariant = Color(0xFFE2E8F0)
+val LightError = Color(0xFFB91C1C) // 6.47:1 on White
+val LightErrorContainer = Color(0xFFFEE2E2)
+val LightOnErrorContainer = Color(0xFF991B1B) // 6.80:1 on LightErrorContainer
+val LightOnline = Color(0xFF15803D) // 5.02:1 on White
+
+// Dark palette tokens (WCAG 2.1 verified in DESIGN.md)
+val BlueDarkPrimary = Color(0xFF60A5FA) // 6.41:1 on DarkSurface
+val BlueDarkOnPrimary = Color(0xFF081426) // 7.26:1 on BlueDarkPrimary
+val BlueDarkContainer = Color(0xFF1E3A5F)
+val BlueDarkOnContainer = Color(0xFFDBEAFE) // 9.43:1 on BlueDarkContainer
+val BlueDarkTertiary = Color(0xFF93C5FD)
+
+val DarkBackground = Color(0xFF0E1621)
+val DarkSurfaceLowest = Color(0xFF0B111A)
+val DarkSurfaceLow = Color(0xFF131C27)
+val DarkSurface = Color(0xFF17212B)
+val DarkSurfaceHigh = Color(0xFF242F3D)
+val DarkOnSurface = Color(0xFFE2E8F0) // 13.22:1 on DarkSurface
+val DarkOnSurfaceVariant = Color(0xFFA8B8CC) // 8.06:1 on DarkSurface, 6.71:1 on DarkSurfaceHigh
+val DarkOutline = Color(0xFF64748B)
+val DarkOutlineVariant = Color(0xFF283546)
+val DarkError = Color(0xFFFCA5A5) // 8.58:1 on DarkSurface
+val DarkOnError = Color(0xFF450A0A)
+val DarkErrorContainer = Color(0xFF7F1D1D)
+val DarkOnErrorContainer = Color(0xFFFEE2E2) // 8.20:1 on DarkErrorContainer
+val DarkOnline = Color(0xFF4ADE80) // 9.35:1 on DarkSurface
+
+val DarkScrim = Color(0xFF000000)

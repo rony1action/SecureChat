@@ -1,11 +1,16 @@
 package com.securechat.app
 
+import android.net.Uri
 import android.os.Bundle
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -14,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -29,15 +35,18 @@ import com.securechat.app.ui.screen.SettingsScreen
 import com.securechat.app.ui.theme.SecureChatTheme
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
 import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.GoogleAuthProvider
-import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private lateinit var auth: FirebaseAuth
-    private val repository = ChatRepository()
+    private val repository = ChatRepository.instance
+    private var isSigningIn by mutableStateOf(false)
+    private var signInErrorMessage by mutableStateOf<String?>(null)
 
     private val googleSignInLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -45,38 +54,42 @@ class MainActivity : ComponentActivity() {
         val task = GoogleSignIn.getSignedInAccountFromIntent(result.data)
         try {
             val account = task.getResult(ApiException::class.java)
-            val credential = GoogleAuthProvider.getCredential(account.idToken, null)
-            auth.signInWithCredential(credential).addOnCompleteListener { task ->
-                if (task.isSuccessful) {
+            val idToken = account.idToken
+            if (idToken.isNullOrBlank()) {
+                isSigningIn = false
+                signInErrorMessage = getString(R.string.login_error_generic)
+                Log.e("MainActivity", "Google sign in failed: missing idToken")
+                return@registerForActivityResult
+            }
+            val credential = GoogleAuthProvider.getCredential(idToken, null)
+            auth.signInWithCredential(credential).addOnCompleteListener { authTask ->
+                isSigningIn = false
+                if (authTask.isSuccessful) {
+                    signInErrorMessage = null
                     val user = auth.currentUser
                     if (user != null) {
-                        val db = FirebaseFirestore.getInstance(FirebaseConfig.FIRESTORE_DATABASE_ID)
-                        val userMap = mutableMapOf<String, Any>(
-                            "uid" to user.uid,
-                            "displayName" to (user.displayName ?: "User"),
-                            "displayNameLower" to (user.displayName ?: "User").lowercase(),
-                            "email" to (user.email ?: ""),
-                            "emailLower" to (user.email ?: "").lowercase(),
-                            "photoURL" to (user.photoUrl?.toString() ?: ""),
-                            "status" to "online",
-                            "lastSeen" to com.google.firebase.Timestamp.now()
-                        )
-
-                        db.collection("users").document(user.uid).get().addOnSuccessListener { document ->
-                            if (!document.exists()) {
-                                userMap["createdAt"] = com.google.firebase.Timestamp.now()
-                                userMap["showOnlineStatus"] = true
-                                db.collection("users").document(user.uid).set(userMap)
-                            } else {
-                                db.collection("users").document(user.uid).update(userMap)
-                            }
+                        lifecycleScope.launch {
+                            repository.ensureUserDocument(user)
                         }
                         initZego(user.uid, user.displayName ?: "User")
                     }
+                } else {
+                    signInErrorMessage = getString(R.string.login_error_generic)
+                    Log.e("MainActivity", "Firebase signInWithCredential failed", authTask.exception)
                 }
             }
         } catch (e: ApiException) {
+            isSigningIn = false
+            val isCanceled = e.statusCode == CommonStatusCodes.CANCELED ||
+                e.statusCode == GoogleSignInStatusCodes.SIGN_IN_CANCELLED
+            if (!isCanceled) {
+                signInErrorMessage = getString(R.string.login_error_generic)
+            }
             Log.e("MainActivity", "Google sign in failed", e)
+        } catch (e: Exception) {
+            isSigningIn = false
+            signInErrorMessage = getString(R.string.login_error_generic)
+            Log.e("MainActivity", "Unexpected Google sign in error", e)
         }
     }
 
@@ -121,6 +134,13 @@ class MainActivity : ComponentActivity() {
                         onDispose { auth.removeAuthStateListener(listener) }
                     }
 
+                    // Ensure Firestore user doc exists whenever a signed-in user is active
+                    LaunchedEffect(currentUser?.uid) {
+                        currentUser?.let { user ->
+                            repository.ensureUserDocument(user)
+                        }
+                    }
+
                     // Handle online status
                     val lifecycleOwner = LocalLifecycleOwner.current
                     DisposableEffect(lifecycleOwner, currentUser) {
@@ -139,25 +159,66 @@ class MainActivity : ComponentActivity() {
 
                     NavHost(
                         navController = navController,
-                        startDestination = if (currentUser != null) "chatList" else "login"
+                        startDestination = if (currentUser != null) "chatList" else "login",
+                        enterTransition = {
+                            slideIntoContainer(
+                                AnimatedContentTransitionScope.SlideDirection.Start,
+                                animationSpec = tween(260)
+                            ) + fadeIn(animationSpec = tween(220))
+                        },
+                        exitTransition = {
+                            slideOutOfContainer(
+                                AnimatedContentTransitionScope.SlideDirection.Start,
+                                targetOffset = { it / 4 },
+                                animationSpec = tween(260)
+                            ) + fadeOut(animationSpec = tween(180))
+                        },
+                        popEnterTransition = {
+                            slideIntoContainer(
+                                AnimatedContentTransitionScope.SlideDirection.End,
+                                initialOffset = { it / 4 },
+                                animationSpec = tween(260)
+                            ) + fadeIn(animationSpec = tween(220))
+                        },
+                        popExitTransition = {
+                            slideOutOfContainer(
+                                AnimatedContentTransitionScope.SlideDirection.End,
+                                animationSpec = tween(260)
+                            ) + fadeOut(animationSpec = tween(180))
+                        }
                     ) {
                         composable("login") {
-                            LoginScreen(onSignInClick = { email -> signIn(email) })
+                            LoginScreen(
+                                onSignInClick = { email -> signIn(email) },
+                                isLoading = isSigningIn,
+                                errorMessage = signInErrorMessage
+                            )
                         }
                         composable("chatList") {
                             ChatListScreen(
                                 onChatClick = { chat ->
                                     val otherUserId = chat.participants.find { it != auth.currentUser?.uid } ?: ""
-                                    navController.navigate("chatWindow/${chat.id}/$otherUserId")
+                                    val encodedChatId = Uri.encode(chat.id)
+                                    val encodedOtherUserId = Uri.encode(otherUserId)
+                                    navController.navigate("chatWindow/$encodedChatId?otherUserId=$encodedOtherUserId") {
+                                        launchSingleTop = true
+                                    }
                                 },
-                                onSettingsClick = { navController.navigate("settings") }
+                                onSettingsClick = {
+                                    navController.navigate("settings") {
+                                        launchSingleTop = true
+                                    }
+                                }
                             )
                         }
                         composable(
-                            route = "chatWindow/{chatId}/{otherUserId}",
+                            route = "chatWindow/{chatId}?otherUserId={otherUserId}",
                             arguments = listOf(
                                 navArgument("chatId") { type = NavType.StringType },
-                                navArgument("otherUserId") { type = NavType.StringType }
+                                navArgument("otherUserId") {
+                                    type = NavType.StringType
+                                    defaultValue = ""
+                                }
                             )
                         ) { backStackEntry ->
                             val chatId = backStackEntry.arguments?.getString("chatId") ?: ""
@@ -174,6 +235,8 @@ class MainActivity : ComponentActivity() {
                                 onLogoutClick = {
                                     scope.launch {
                                         repository.updateOnlineStatus(false)
+                                        CallService.unInit()
+                                        repository.clearSessionCaches()
                                         val gso = getGoogleSignInOptions()
                                         GoogleSignIn.getClient(this@MainActivity, gso).signOut().addOnCompleteListener {
                                             auth.signOut()
@@ -189,6 +252,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun signIn(email: String? = null) {
+        if (isSigningIn) return
+        isSigningIn = true
+        signInErrorMessage = null
         val gso = getGoogleSignInOptions(email)
         val googleSignInClient = GoogleSignIn.getClient(this, gso)
         googleSignInLauncher.launch(googleSignInClient.signInIntent)

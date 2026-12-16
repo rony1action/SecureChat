@@ -1,41 +1,41 @@
 {
   "project_info": {
-    "project_number": "316047741638",
-    "project_id": "gen-lang-client-0649911278",
-    "storage_bucket": "gen-lang-client-0649911278.firebasestorage.app"
+    "project_number": "550117314640",
+    "project_id": "chat-162ad",
+    "storage_bucket": "chat-162ad.firebasestorage.app"
   },
   "client": [
     {
       "client_info": {
-        "mobilesdk_app_id": "1:316047741638:android:5aab22dadcaffa9573bdc7",
+        "mobilesdk_app_id": "1:550117314640:android:14ab130655a216464d4155",
         "android_client_info": {
           "package_name": "com.securechat.app"
         }
       },
       "oauth_client": [
         {
-          "client_id": "316047741638-k2d9skdtufe0ldt019mdqu4vl6hqg050.apps.googleusercontent.com",
+          "client_id": "550117314640-hcqk8fvvb9dctotkr57q18c6med2igad.apps.googleusercontent.com",
           "client_type": 1,
           "android_info": {
             "package_name": "com.securechat.app",
-            "certificate_hash": "65d15b7d403b06a68eb8b97f4e237c80c37f537d"
+            "certificate_hash": "d7ce612fa1bee3789aeb78d4d4b2a9a5dc36febd"
           }
         },
         {
-          "client_id": "316047741638-dk0ibe2oheeja5gjqteo8j1ejv3rrjat.apps.googleusercontent.com",
+          "client_id": "550117314640-u48eccjstf1mpos5m7je3amk1qks18p4.apps.googleusercontent.com",
           "client_type": 3
         }
       ],
       "api_key": [
         {
-          "current_key": "AIzaSyBzj0-OsrUL0khw9t0StOPN5cL1tNA0H9w"
+          "current_key": "AIzaSyBVr6VGrvUp4qvSEVlsxF0w-RkdwOYx2AU"
         }
       ],
       "services": {
         "appinvite_service": {
           "other_platform_oauth_client": [
             {
-              "client_id": "316047741638-dk0ibe2oheeja5gjqteo8j1ejv3rrjat.apps.googleusercontent.com",
+              "client_id": "550117314640-u48eccjstf1mpos5m7je3amk1qks18p4.apps.googleusercontent.com",
               "client_type": 3
             }
           ]

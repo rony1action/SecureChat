@@ -1,6 +1,7 @@
 package com.securechat.app.data.model
 
 import com.google.firebase.Timestamp
+import com.google.firebase.firestore.Exclude
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.PropertyName
 
@@ -14,6 +15,7 @@ data class UserProfile(
     @get:PropertyName("photoURL")
     @set:PropertyName("photoURL")
     var photoURL: String = "",
+    val publicKey: String = "",
     val status: String = "offline",
     val lastSeen: Timestamp = Timestamp.now(),
     val showOnlineStatus: Boolean = true,
@@ -30,20 +32,30 @@ data class Chat(
     val createdAt: Timestamp = Timestamp.now()
 )
 
+@IgnoreExtraProperties
 data class LastMessage(
     val text: String = "",
     val senderId: String = "",
     val timestamp: Timestamp = Timestamp.now(),
-    val status: String = "sent"
+    val status: String = "sent",
+    val encrypted: Boolean = false,
+    val senderPublicKey: String = "",
+    val recipientPublicKey: String = ""
 )
 
+@IgnoreExtraProperties
 data class Message(
     val id: String = "",
     val text: String = "",
     val senderId: String = "",
     val timestamp: Timestamp = Timestamp.now(),
     val status: String = "sent",
-    val imageUrl: String? = null
+    val imageUrl: String? = null,
+    val encrypted: Boolean = false,
+    val encryptionVersion: Int = 0,
+    val senderPublicKey: String = "",
+    val recipientPublicKey: String = "",
+    @get:Exclude val isDecryptionFailed: Boolean = false
 )
 
 data class TypingStatus(

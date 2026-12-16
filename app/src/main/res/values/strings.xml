@@ -1,4 +1,116 @@
 <resources>
     <string name="app_name">SecureChat</string>
-    <string name="default_web_client_id">316047741638-dk0ibe2oheeja5gjqteo8j1ejv3rrjat.apps.googleusercontent.com</string>
+
+    <!-- Common -->
+    <string name="action_back">Back</string>
+    <string name="action_close">Close</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="label_loading">Loading…</string>
+    <string name="label_user_fallback">User</string>
+
+    <!-- Login -->
+    <string name="login_subtitle">Fast, simple messaging with your contacts.</string>
+    <string name="login_continue_google">Continue with Google</string>
+    <string name="cd_google_logo">Google logo</string>
+    <string name="cd_app_logo">SecureChat logo</string>
+    <string name="login_signing_in">Signing in…</string>
+    <string name="login_error_generic">Could not sign in with Google. Please try again.</string>
+    <string name="login_e2ee_badge">End-to-end encrypted messaging</string>
+
+    <!-- Presence -->
+    <string name="status_online">Online</string>
+    <string name="status_offline">Offline</string>
+    <string name="status_invisible">Invisible</string>
+    <string name="cd_user_avatar">%1$s avatar</string>
+    <string name="cd_presence_online">%1$s, online</string>
+    <string name="cd_presence_offline">%1$s, offline</string>
+
+    <!-- Chat List -->
+    <string name="cd_settings">Settings</string>
+    <string name="search_people_placeholder">Search people…</string>
+    <string name="cd_clear_search">Clear search</string>
+    <string name="section_searching">Searching…</string>
+    <string name="section_search_results">Search results</string>
+    <string name="section_suggested_people">People</string>
+    <string name="empty_search_results">No users found</string>
+    <string name="error_searching_users">Could not search users. Tap retry to try again.</string>
+    <string name="error_searching_users_permission">Cannot search people: Firestore rules for /users deny read access.</string>
+    <string name="empty_chats_title">No chats yet</string>
+    <string name="empty_chats_subtitle">Search for a user above to start messaging.</string>
+    <string name="error_loading_chats">Could not load your chats.</string>
+    <string name="error_opening_chat">Could not open chat. Please try again.</string>
+    <string name="label_typing">Typing…</string>
+    <string name="label_no_messages_yet">No messages yet</string>
+    <string name="label_my_profile">My Profile</string>
+    <string name="label_unknown_user">Unknown</string>
+    <string name="time_now">Now</string>
+    <string name="time_minutes_short">%1$d min</string>
+    <string name="time_hours_short">%1$d hr</string>
+    <string name="time_yesterday">Yesterday</string>
+    <string name="cd_unread_count">%1$d unread messages</string>
+
+    <!-- Chat Window -->
+    <string name="cd_audio_call">Audio call</string>
+    <string name="cd_video_call">Video call</string>
+    <string name="label_image_selected">Image attached</string>
+    <string name="cd_selected_image">Selected image preview</string>
+    <string name="cd_remove_image">Remove image</string>
+    <string name="cd_toggle_emoji">Toggle emoji panel</string>
+    <string name="cd_show_keyboard">Show keyboard</string>
+    <string name="cd_attach_image">Attach image</string>
+    <string name="composer_placeholder">Type a message…</string>
+    <string name="cd_send_message">Send message</string>
+    <string name="cd_fullscreen_image">Fullscreen message image</string>
+    <string name="cd_message_image">Message image</string>
+    <string name="label_message_deleted">This message was deleted</string>
+    <string name="label_today">Today</string>
+    <string name="label_image_preview">Image</string>
+    <string name="status_sending">Sending</string>
+    <string name="status_sent">Sent</string>
+    <string name="status_seen">Seen</string>
+    <string name="status_failed">Failed to send. Tap to retry.</string>
+    <string name="cd_message_sending">Sending message</string>
+    <string name="cd_message_sent">Sent</string>
+    <string name="cd_message_seen">Seen</string>
+    <string name="cd_message_failed">Failed to send, tap to retry</string>
+    <string name="empty_thread_title">Say hello</string>
+    <string name="empty_thread_subtitle">Send a message or photo to start the conversation.</string>
+    <string name="error_loading_messages">Could not load messages.</string>
+    <string name="error_image_processing">Could not process selected image.</string>
+    <string name="label_message_copied">Message copied</string>
+    <string name="label_scroll_unread_new">New messages</string>
+    <string name="cd_scroll_to_bottom">Jump to latest messages</string>
+    <string name="label_call_unavailable">Calling is not configured yet.</string>
+    <string name="label_decryption_failed">Message unavailable on this device</string>
+    <string name="cd_e2ee_active">End-to-end encrypted</string>
+    <string name="cd_e2ee_pending">Waiting for peer encryption key</string>
+    <string name="e2ee_status_active">End-to-end encrypted</string>
+    <string name="e2ee_status_pending">Encryption pending peer login</string>
+    <string name="e2ee_dialog_title">End-to-End Encryption</string>
+    <string name="e2ee_dialog_active_desc">Messages and images in this chat are encrypted on your device using ECDH P-256 + AES-256-GCM. Only you and %1$s hold the keys to read them.</string>
+    <string name="e2ee_dialog_pending_desc">%1$s has not published an encryption key from the updated app yet. Messages will automatically upgrade to end-to-end encryption once they sign in.</string>
+    <string name="e2ee_safety_number_label">Safety Number</string>
+    <string name="e2ee_copy_safety_number">Copy Safety Number</string>
+    <string name="e2ee_safety_number_copied">Safety number copied</string>
+    <string name="e2ee_tap_to_verify">Verify safety number</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_section_appearance">Appearance</string>
+    <string name="settings_theme_light">Light</string>
+    <string name="settings_theme_dark">Dark</string>
+    <string name="settings_theme_auto">Auto</string>
+    <string name="settings_section_security">Encryption &amp; Security</string>
+    <string name="settings_e2ee_title">End-to-End Encryption</string>
+    <string name="settings_e2ee_subtitle_active">ECDH P-256 · AES-256-GCM active</string>
+    <string name="settings_e2ee_fingerprint">Key fingerprint: %1$s</string>
+    <string name="settings_section_privacy">Privacy</string>
+    <string name="settings_online_status_title">Online status</string>
+    <string name="settings_online_status_subtitle">Show others when you are active</string>
+    <string name="settings_section_account">Account</string>
+    <string name="settings_log_out">Log out</string>
+    <string name="logout_confirm_title">Log out of SecureChat?</string>
+    <string name="logout_confirm_message">You can sign back in anytime with your Google account.</string>
+    <string name="logout_confirm_action">Log out</string>
 </resources>

@@ -1,38 +1,58 @@
 package com.securechat.app.ui.screen
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.outlined.DarkMode
+import androidx.compose.material.icons.outlined.LightMode
+import androidx.compose.material.icons.outlined.SettingsSuggest
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
+import com.securechat.app.R
 import com.securechat.app.data.model.UserProfile
 import com.securechat.app.data.repository.ChatRepository
-import com.securechat.app.ui.theme.*
+import com.securechat.app.ui.components.UserAvatarWithPresence
+import com.securechat.app.ui.theme.LocalThemeController
+import com.securechat.app.ui.theme.ThemeSelection
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(onBackClick: () -> Unit, onLogoutClick: () -> Unit) {
-    val repository = remember { ChatRepository() }
+    val repository = remember { ChatRepository.instance }
     val scope = rememberCoroutineScope()
     val currentUser = repository.getCurrentUser()
-    var userProfile by remember { mutableStateOf<UserProfile?>(null) }
-    
-    val themeSelectionState = LocalThemeSelection.current
+    var userProfile by remember(currentUser?.uid) {
+        mutableStateOf(currentUser?.uid?.let { repository.getCachedUserProfile(it) })
+    }
+    var showLogoutDialog by rememberSaveable { mutableStateOf(false) }
+
+    val themeController = LocalThemeController.current
 
     LaunchedEffect(currentUser?.uid) {
         currentUser?.uid?.let { uid ->
@@ -42,156 +62,308 @@ fun SettingsScreen(onBackClick: () -> Unit, onLogoutClick: () -> Unit) {
         }
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("Settings", fontWeight = FontWeight.Bold) },
-                navigationIcon = {
-                    IconButton(onClick = onBackClick) {
-                        Icon(Icons.Default.ArrowBackIosNew, contentDescription = "Back")
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
-                )
-            )
-        }
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .background(MaterialTheme.colorScheme.background)
-                .padding(horizontal = 20.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Spacer(modifier = Modifier.height(32.dp))
+    val displayName = userProfile?.displayName?.ifBlank { null }
+        ?: currentUser?.displayName
+        ?: stringResource(R.string.label_user_fallback)
+    val email = userProfile?.email?.ifBlank { null } ?: currentUser?.email ?: ""
+    val showOnline = userProfile?.showOnlineStatus ?: true
 
-            // Profile Section
-            Box(contentAlignment = Alignment.Center) {
-                AsyncImage(
-                    model = currentUser?.photoUrl,
-                    contentDescription = null,
-                    modifier = Modifier
-                        .size(120.dp)
-                        .clip(CircleShape),
-                    contentScale = ContentScale.Crop
-                )
+    SettingsScreenContent(
+        displayName = displayName,
+        email = email,
+        photoUrl = userProfile?.photoURL ?: currentUser?.photoUrl?.toString(),
+        showOnline = showOnline,
+        themeSelection = themeController.selection,
+        onThemeSelect = themeController.onSelect,
+        onToggleOnlineStatus = { show ->
+            scope.launch {
+                repository.updateShowOnlineStatus(show)
             }
+        },
+        showLogoutDialog = showLogoutDialog,
+        onShowLogoutDialogChange = { showLogoutDialog = it },
+        onBackClick = onBackClick,
+        onLogoutConfirm = onLogoutClick
+    )
+}
 
-            Spacer(modifier = Modifier.height(16.dp))
-
-            Text(
-                text = currentUser?.displayName ?: "User",
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold
-            )
-            Text(
-                text = currentUser?.email ?: "",
-                style = MaterialTheme.typography.bodyMedium,
-                color = Slate500
-            )
-
-            Spacer(modifier = Modifier.height(40.dp))
-
-            // Appearance Section
-            SettingsSectionTitle("APPEARANCE")
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .padding(8.dp)
-                        .fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun SettingsScreenContent(
+    displayName: String,
+    email: String,
+    photoUrl: String?,
+    showOnline: Boolean,
+    themeSelection: ThemeSelection,
+    onThemeSelect: (ThemeSelection) -> Unit,
+    onToggleOnlineStatus: (Boolean) -> Unit,
+    showLogoutDialog: Boolean,
+    onShowLogoutDialogChange: (Boolean) -> Unit,
+    onBackClick: () -> Unit,
+    onLogoutConfirm: () -> Unit
+) {
+    if (showLogoutDialog) {
+        AlertDialog(
+            onDismissRequest = { onShowLogoutDialogChange(false) },
+            title = {
+                Text(
+                    text = stringResource(R.string.logout_confirm_title),
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(R.string.logout_confirm_message),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { onShowLogoutDialogChange(false) },
+                    modifier = Modifier.sizeIn(minHeight = 48.dp)
                 ) {
-                    ThemeOption("Light", Icons.Outlined.LightMode, themeSelectionState.value == ThemeSelection.LIGHT) { 
-                        themeSelectionState.value = ThemeSelection.LIGHT 
-                    }
-                    ThemeOption("Dark", Icons.Outlined.DarkMode, themeSelectionState.value == ThemeSelection.DARK) { 
-                        themeSelectionState.value = ThemeSelection.DARK 
-                    }
-                    ThemeOption("Auto", Icons.Outlined.SettingsSuggest, themeSelectionState.value == ThemeSelection.AUTO) { 
-                        themeSelectionState.value = ThemeSelection.AUTO 
-                    }
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onShowLogoutDialogChange(false)
+                        onLogoutConfirm()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier.sizeIn(minHeight = 48.dp)
+                ) {
+                    Text(stringResource(R.string.logout_confirm_action))
                 }
             }
+        )
+    }
 
-            Spacer(modifier = Modifier.height(24.dp))
-
-            // Privacy Section
-            SettingsSectionTitle("PRIVACY & SECURITY")
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .padding(16.dp)
-                        .fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Surface(
-                        modifier = Modifier.size(40.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        color = PrimaryBlue.copy(alpha = 0.1f)
-                    ) {
-                        Icon(
-                            if (userProfile?.showOnlineStatus ?: true) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
-                            contentDescription = null,
-                            tint = if (userProfile?.showOnlineStatus ?: true) PrimaryBlue else Slate400,
-                            modifier = Modifier.padding(8.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(16.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Online Status", fontWeight = FontWeight.Bold)
-                        Text("Show when you're active", style = MaterialTheme.typography.bodySmall, color = Slate500)
-                    }
-                    Switch(
-                        checked = userProfile?.showOnlineStatus ?: true,
-                        onCheckedChange = { show ->
-                            scope.launch {
-                                repository.updateShowOnlineStatus(show)
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        topBar = {
+            Surface(color = MaterialTheme.colorScheme.surface) {
+                Column {
+                    TopAppBar(
+                        title = {
+                            Text(
+                                text = stringResource(R.string.settings_title),
+                                style = MaterialTheme.typography.titleLarge
+                            )
+                        },
+                        navigationIcon = {
+                            IconButton(
+                                onClick = onBackClick,
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = stringResource(R.string.action_back)
+                                )
                             }
                         },
-                        colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = PrimaryBlue)
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = Color.Transparent,
+                            titleContentColor = MaterialTheme.colorScheme.onSurface
+                        )
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 560.dp)
+                    .fillMaxSize()
+                    .consumeWindowInsets(innerPadding)
+                    .verticalScroll(rememberScrollState())
+                    .padding(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = innerPadding.calculateTopPadding() + 24.dp,
+                        bottom = innerPadding.calculateBottomPadding() + 24.dp
+                    ),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                UserAvatarWithPresence(
+                    photoUrl = photoUrl,
+                    email = email,
+                    displayName = displayName,
+                    isOnline = false,
+                    size = 96.dp,
+                    showPresenceDot = false,
+                    contentDescriptionText = stringResource(R.string.cd_user_avatar, displayName)
+                )
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                Text(
+                    text = displayName,
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    textAlign = TextAlign.Center
+                )
+                if (email.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = email,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
                     )
                 }
-            }
 
-            Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(28.dp))
 
-            // Logout Section
-            Surface(
-                onClick = onLogoutClick,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
-            ) {
-                Row(
-                    modifier = Modifier.padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Surface(
-                        modifier = Modifier.size(40.dp),
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color.Red.copy(alpha = 0.1f)
+                SettingsSectionTitle(stringResource(R.string.settings_section_appearance))
+                SettingsGroupCard {
+                    Row(
+                        modifier = Modifier
+                            .padding(8.dp)
+                            .fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(
-                            Icons.Default.Logout,
-                            contentDescription = null,
-                            tint = Color.Red,
-                            modifier = Modifier.padding(8.dp)
+                        ThemeOption(
+                            label = stringResource(R.string.settings_theme_light),
+                            icon = Icons.Outlined.LightMode,
+                            isSelected = themeSelection == ThemeSelection.LIGHT
+                        ) {
+                            onThemeSelect(ThemeSelection.LIGHT)
+                        }
+                        ThemeOption(
+                            label = stringResource(R.string.settings_theme_dark),
+                            icon = Icons.Outlined.DarkMode,
+                            isSelected = themeSelection == ThemeSelection.DARK
+                        ) {
+                            onThemeSelect(ThemeSelection.DARK)
+                        }
+                        ThemeOption(
+                            label = stringResource(R.string.settings_theme_auto),
+                            icon = Icons.Outlined.SettingsSuggest,
+                            isSelected = themeSelection == ThemeSelection.AUTO
+                        ) {
+                            onThemeSelect(ThemeSelection.AUTO)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(24.dp))
+
+                SettingsSectionTitle(stringResource(R.string.settings_section_privacy))
+                SettingsGroupCard {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .sizeIn(minHeight = 64.dp)
+                            .toggleable(
+                                value = showOnline,
+                                role = Role.Switch,
+                                onValueChange = onToggleOnlineStatus
+                            )
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SettingsRowIcon(
+                            icon = if (showOnline) Icons.Outlined.Visibility else Icons.Outlined.VisibilityOff,
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Spacer(modifier = Modifier.width(16.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.settings_online_status_title),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = stringResource(R.string.settings_online_status_subtitle),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Switch(
+                            checked = showOnline,
+                            onCheckedChange = null
                         )
                     }
-                    Spacer(modifier = Modifier.width(16.dp))
-                    Text("Log Out", fontWeight = FontWeight.Bold)
+                }
+
+                Spacer(modifier = Modifier.height(24.dp))
+
+                SettingsSectionTitle(stringResource(R.string.settings_section_account))
+                SettingsGroupCard {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .sizeIn(minHeight = 56.dp)
+                            .clickable(role = Role.Button) { onShowLogoutDialogChange(true) }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SettingsRowIcon(
+                            icon = Icons.AutoMirrored.Filled.Logout,
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        Spacer(modifier = Modifier.width(16.dp))
+                        Text(
+                            text = stringResource(R.string.settings_log_out),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SettingsGroupCard(content: @Composable () -> Unit) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.medium),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun SettingsRowIcon(
+    icon: ImageVector,
+    containerColor: Color,
+    contentColor: Color
+) {
+    Surface(
+        modifier = Modifier.size(40.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = containerColor
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier.size(22.dp)
+            )
         }
     }
 }
@@ -201,39 +373,62 @@ fun SettingsSectionTitle(title: String) {
     Text(
         text = title,
         style = MaterialTheme.typography.labelMedium,
-        color = Slate400,
-        fontWeight = FontWeight.Bold,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 8.dp, bottom = 8.dp)
+            .padding(start = 4.dp, bottom = 8.dp)
     )
 }
 
 @Composable
-fun RowScope.ThemeOption(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, isSelected: Boolean, onClick: () -> Unit) {
+fun RowScope.ThemeOption(
+    label: String,
+    icon: ImageVector,
+    isSelected: Boolean,
+    onClick: () -> Unit
+) {
+    val containerColor by animateColorAsState(
+        targetValue = if (isSelected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+        animationSpec = tween(200),
+        label = "theme_option_bg"
+    )
     Surface(
         onClick = onClick,
         modifier = Modifier
             .weight(1f)
-            .padding(4.dp),
-        shape = RoundedCornerShape(16.dp),
-        color = if (isSelected) MaterialTheme.colorScheme.surface else Color.Transparent,
-        shadowElevation = if (isSelected) 2.dp else 0.dp
+            .heightIn(min = 64.dp)
+            .semantics { selected = isSelected },
+        shape = MaterialTheme.shapes.small,
+        color = containerColor
     ) {
         Column(
-            modifier = Modifier.padding(vertical = 12.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
         ) {
             Icon(
-                icon,
+                imageVector = icon,
                 contentDescription = null,
-                tint = if (isSelected) PrimaryBlue else Slate400
+                tint = if (isSelected) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier.size(22.dp)
             )
+            Spacer(modifier = Modifier.height(6.dp))
             Text(
-                label,
-                style = MaterialTheme.typography.labelMedium,
-                color = if (isSelected) PrimaryBlue else Slate400,
-                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                text = label,
+                style = MaterialTheme.typography.labelLarge,
+                color = if (isSelected) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                textAlign = TextAlign.Center
             )
         }
     }
