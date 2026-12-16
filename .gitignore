@@ -1,15 +1,49 @@
+# Gradle & Android build outputs
+.gradle/
+build/
+*/build/
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+*.hprof
+*.log
+
+# Kotlin compiler caches
+.kotlin/
+*.kotlin_module
+
+# Local environment & SDK path
+local.properties
+
+# IDE & Editor local state
 *.iml
-.gradle
-/local.properties
 /.idea/caches
 /.idea/libraries
 /.idea/modules.xml
 /.idea/workspace.xml
 /.idea/navEditor.xml
 /.idea/assetWizardSettings.xml
+/.idea/appInsightsSettings.xml
+/.idea/deploymentTargetSelector.xml
+/.idea/deviceManager.xml
+/.idea/runConfigurations.xml
+/.idea/studiobot.xml
+/.idea/shelf
+/.idea/vcs.xml
+.vscode/
+
+# OS files
 .DS_Store
-/build
-/captures
-.externalNativeBuild
-.cxx
-local.properties
+Thumbs.db
+
+# Local agent/assistant skills & Python caches
+.agents/
+.claude/
+.cursor/
+__pycache__/
+*.pyc

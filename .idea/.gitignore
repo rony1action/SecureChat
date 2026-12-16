@@ -1,4 +1,9 @@
 # Default ignored files
 /shelf/
 /workspace.xml
+/appInsightsSettings.xml
+/deploymentTargetSelector.xml
+/deviceManager.xml
+/runConfigurations.xml
+/studiobot.xml
 vcs.xml
