@@ -24,11 +24,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.securechat.app.data.model.getOptimizedGooglePhotoUrl
 import com.securechat.app.ui.theme.SecureChatTheme
 
@@ -78,8 +80,12 @@ fun UserAvatarWithPresence(
             }
 
             if (resolvedUrl.isNotBlank()) {
+                val context = LocalContext.current
                 AsyncImage(
-                    model = resolvedUrl,
+                    model = ImageRequest.Builder(context)
+                        .data(resolvedUrl)
+                        .crossfade(true)
+                        .build(),
                     contentDescription = null,
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop

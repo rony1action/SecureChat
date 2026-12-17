@@ -6,6 +6,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -22,10 +23,14 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.firebase.Timestamp
+import com.securechat.app.data.model.CallRecord
 import com.securechat.app.data.model.Message
 import com.securechat.app.data.model.MessageReaction
 import com.securechat.app.data.model.UserProfile
+import com.securechat.app.ui.screen.CallsScreenContent
 import com.securechat.app.ui.screen.ChatWindowContent
+import com.securechat.app.ui.screen.HomeScreenScaffold
+import com.securechat.app.ui.screen.HomeTab
 import com.securechat.app.ui.screen.SettingsScreenContent
 import com.securechat.app.ui.screen.UserListItem
 import com.securechat.app.ui.theme.SecureChatTheme
@@ -266,11 +271,13 @@ class SecureChatUiTest {
     }
 
     @Test
-    fun settingsHidesEncryptionUiAndShowsLogoutConfirmation() {
+    fun settingsShowsRecoveryCodeDialogHidesE2eeClaimAndShowsLogoutConfirmation() {
+        val sampleRecoveryCode = "A1B2-C3D4-E5F6-G7H8-J9K0-M1N2-P3Q4-R5S6"
         composeRule.setContent {
             SecureChatTheme(forcedSelection = ThemeSelection.LIGHT) {
                 var theme by remember { mutableStateOf(ThemeSelection.LIGHT) }
                 var showLogout by remember { mutableStateOf(false) }
+                var showRecovery by remember { mutableStateOf(false) }
                 SettingsScreenContent(
                     displayName = "Alice",
                     email = "alice@example.com",
@@ -279,6 +286,10 @@ class SecureChatUiTest {
                     themeSelection = theme,
                     onThemeSelect = { theme = it },
                     onToggleOnlineStatus = {},
+                    recoveryCode = sampleRecoveryCode,
+                    needsRecoveryRestore = false,
+                    showRecoveryDialog = showRecovery,
+                    onShowRecoveryDialogChange = { showRecovery = it },
                     showLogoutDialog = showLogout,
                     onShowLogoutDialogChange = { showLogout = it },
                     onBackClick = {},
@@ -288,8 +299,47 @@ class SecureChatUiTest {
         }
 
         composeRule.onNodeWithText("End-to-End Encryption").assertDoesNotExist()
+        composeRule.onNodeWithText("End-to-end encrypted").assertDoesNotExist()
+        composeRule.onNodeWithText("Recovery code").performClick()
+        composeRule.onNodeWithText("Your recovery code").assertIsDisplayed()
+        composeRule.onNodeWithText(sampleRecoveryCode).assertIsDisplayed()
+        composeRule.onNodeWithText("Close").performClick()
+
         composeRule.onNodeWithText("Log out").performClick()
         composeRule.onNodeWithText("Log out of SecureChat?").assertIsDisplayed()
+    }
+
+    @Test
+    fun settingsShowsRecoveryRestorePromptWhenBackupRestoreIsNeeded() {
+        composeRule.setContent {
+            SecureChatTheme(forcedSelection = ThemeSelection.LIGHT) {
+                var showRecovery by remember { mutableStateOf(false) }
+                var input by remember { mutableStateOf("") }
+                SettingsScreenContent(
+                    displayName = "Alice",
+                    email = "alice@example.com",
+                    photoUrl = null,
+                    showOnline = true,
+                    themeSelection = ThemeSelection.LIGHT,
+                    onThemeSelect = {},
+                    onToggleOnlineStatus = {},
+                    recoveryCode = null,
+                    needsRecoveryRestore = true,
+                    showRecoveryDialog = showRecovery,
+                    onShowRecoveryDialogChange = { showRecovery = it },
+                    recoveryRestoreInput = input,
+                    onRecoveryRestoreInputChange = { input = it },
+                    showLogoutDialog = false,
+                    onShowLogoutDialogChange = {},
+                    onBackClick = {},
+                    onLogoutConfirm = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Action needed: enter your recovery code to restore keys").assertIsDisplayed()
+        composeRule.onNodeWithText("Recovery code").performClick()
+        composeRule.onNodeWithText("Restore key backup").assertIsDisplayed()
     }
 
     @Test
@@ -497,5 +547,120 @@ class SecureChatUiTest {
         composeRule.onNodeWithContentDescription("Send message").assertDoesNotExist()
         composeRule.onNodeWithContentDescription("React with Wow").assertDoesNotExist()
         composeRule.onNodeWithContentDescription("Close").performClick()
+    }
+
+    @Test
+    fun chatWindowDisplaysAccessibleAudioAndVideoCallButtonsAndTriggersCallbacks() {
+        var audioClicks = 0
+        var videoClicks = 0
+        val peer = UserProfile(
+            uid = "uid_bob",
+            displayName = "Bob",
+            email = "bob@example.com",
+            status = "online",
+            showOnlineStatus = true
+        )
+
+        composeRule.setContent {
+            SecureChatTheme(forcedSelection = ThemeSelection.LIGHT) {
+                val snackbarHostState = remember { SnackbarHostState() }
+                ChatWindowContent(
+                    chatId = "chat_calls",
+                    otherUserId = "uid_bob",
+                    currentUserId = "uid_alice",
+                    otherUser = peer,
+                    isOtherTyping = false,
+                    messages = emptyList(),
+                    pendingMessages = emptyList(),
+                    isLoadingMessages = false,
+                    messagesError = false,
+                    text = "",
+                    onTextChange = {},
+                    selectedImageModel = null,
+                    onRemoveImage = {},
+                    showEmojiPicker = false,
+                    onShowEmojiPickerChange = {},
+                    viewingImage = null,
+                    onViewingImageChange = {},
+                    isSending = false,
+                    isCompressingImage = false,
+                    snackbarHostState = snackbarHostState,
+                    onBackClick = {},
+                    onRetryLoadMessages = {},
+                    onAudioCallClick = { audioClicks++ },
+                    onVideoCallClick = { videoClicks++ },
+                    onPickImageClick = {},
+                    onSendMessage = {},
+                    onRetryFailedMessage = {}
+                )
+            }
+        }
+
+        val audioNode = composeRule.onNodeWithContentDescription("Audio call")
+        val videoNode = composeRule.onNodeWithContentDescription("Video call")
+        audioNode.assertIsDisplayed().performClick()
+        videoNode.assertIsDisplayed().performClick()
+        assertEquals(1, audioClicks)
+        assertEquals(1, videoClicks)
+    }
+
+    @Test
+    fun homeBottomTabsSwitchBetweenChatsCallsAndSettings() {
+        composeRule.setContent {
+            SecureChatTheme(forcedSelection = ThemeSelection.LIGHT) {
+                var selectedTab by remember { mutableStateOf(HomeTab.CHATS) }
+                HomeScreenScaffold(
+                    selectedTab = selectedTab,
+                    onSelectTab = { selectedTab = it },
+                    chatsContent = { Text("Chats body") },
+                    callsContent = { Text("Calls body") },
+                    settingsContent = { Text("Settings body") }
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Chats body").assertIsDisplayed()
+        composeRule.onNodeWithText("Calls").performClick()
+        composeRule.onNodeWithText("Calls body").assertIsDisplayed()
+        composeRule.onNodeWithText("Settings").performClick()
+        composeRule.onNodeWithText("Settings body").assertIsDisplayed()
+    }
+
+    @Test
+    fun callsScreenShowsCallHistoryAndRedialButtons() {
+        var audioCalls = 0
+        var videoCalls = 0
+        val record = CallRecord(
+            id = "call_1",
+            participants = listOf("uid_alice", "uid_bob"),
+            callerId = "uid_alice",
+            calleeId = "uid_bob",
+            type = "video",
+            status = "initiated",
+            timestamp = Timestamp(Date())
+        )
+        val peers = mapOf(
+            "uid_bob" to UserProfile(uid = "uid_bob", displayName = "Bob", email = "bob@example.com")
+        )
+
+        composeRule.setContent {
+            SecureChatTheme(forcedSelection = ThemeSelection.LIGHT) {
+                CallsScreenContent(
+                    currentUserId = "uid_alice",
+                    calls = listOf(record),
+                    peerProfiles = peers,
+                    isLoading = false,
+                    hasError = false,
+                    onAudioCallClick = { _, _ -> audioCalls++ },
+                    onVideoCallClick = { _, _ -> videoCalls++ }
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Bob").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Audio call").assertIsDisplayed().performClick()
+        composeRule.onNodeWithContentDescription("Video call").assertIsDisplayed().performClick()
+        assertEquals(1, audioCalls)
+        assertEquals(1, videoCalls)
     }
 }

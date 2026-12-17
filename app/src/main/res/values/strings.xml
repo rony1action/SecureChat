@@ -16,7 +16,6 @@
     <string name="cd_app_logo">SecureChat logo</string>
     <string name="login_signing_in">Signing in…</string>
     <string name="login_error_generic">Could not sign in with Google. Please try again.</string>
-    <string name="login_e2ee_badge">End-to-end encrypted messaging</string>
 
     <!-- Presence -->
     <string name="status_online">Online</string>
@@ -90,6 +89,8 @@
     <string name="label_scroll_unread_new">New messages</string>
     <string name="cd_scroll_to_bottom">Jump to latest messages</string>
     <string name="label_call_unavailable">Calling is not configured yet.</string>
+    <string name="error_call_failed">Could not start call. Please try again.</string>
+    <string name="error_call_permission">Camera and microphone permissions are required to place a call.</string>
     <string name="label_decryption_failed">Message unavailable on this device</string>
     <string name="reaction_love">Love</string>
     <string name="reaction_wow">Wow</string>
@@ -103,17 +104,6 @@
     <string name="emoji_tab_love">Love</string>
     <string name="emoji_tab_happy">Happy</string>
     <string name="emoji_tab_feelings">Moods</string>
-    <string name="cd_e2ee_active">End-to-end encrypted</string>
-    <string name="cd_e2ee_pending">Waiting for peer encryption key</string>
-    <string name="e2ee_status_active">End-to-end encrypted</string>
-    <string name="e2ee_status_pending">Encryption pending peer login</string>
-    <string name="e2ee_dialog_title">End-to-End Encryption</string>
-    <string name="e2ee_dialog_active_desc">Messages and images in this chat are encrypted on your device using ECDH P-256 + AES-256-GCM. Only you and %1$s hold the keys to read them.</string>
-    <string name="e2ee_dialog_pending_desc">%1$s has not published an encryption key from the updated app yet. Messages will automatically upgrade to end-to-end encryption once they sign in.</string>
-    <string name="e2ee_safety_number_label">Safety Number</string>
-    <string name="e2ee_copy_safety_number">Copy Safety Number</string>
-    <string name="e2ee_safety_number_copied">Safety number copied</string>
-    <string name="e2ee_tap_to_verify">Verify safety number</string>
 
     <!-- Settings -->
     <string name="settings_title">Settings</string>
@@ -121,10 +111,27 @@
     <string name="settings_theme_light">Light</string>
     <string name="settings_theme_dark">Dark</string>
     <string name="settings_theme_auto">Auto</string>
-    <string name="settings_section_security">Encryption &amp; Security</string>
-    <string name="settings_e2ee_title">End-to-End Encryption</string>
-    <string name="settings_e2ee_subtitle_active">ECDH P-256 · AES-256-GCM active</string>
-    <string name="settings_e2ee_fingerprint">Key fingerprint: %1$s</string>
+    <string name="settings_section_key_backup">Key backup &amp; recovery</string>
+    <string name="settings_recovery_code_title">Recovery code</string>
+    <string name="settings_recovery_code_subtitle_ready">View backup code or rotate key</string>
+    <string name="settings_recovery_code_subtitle_restore">Action needed: enter your recovery code to restore keys</string>
+    <string name="recovery_dialog_view_title">Your recovery code</string>
+    <string name="recovery_dialog_view_desc">Save this code somewhere safe. It is never stored on our servers and is needed to restore backed-up keys on a new device.</string>
+    <string name="recovery_action_copy">Copy code</string>
+    <string name="recovery_copied_snackbar">Recovery code copied</string>
+    <string name="recovery_action_rotate">Rotate key &amp; code</string>
+    <string name="recovery_rotate_confirm_title">Rotate key and recovery code?</string>
+    <string name="recovery_rotate_confirm_desc">A new key and recovery code will replace your server backup. Future messages use the new key.</string>
+    <string name="recovery_rotate_action">Rotate key</string>
+    <string name="recovery_rotated_snackbar">New key and recovery code created</string>
+    <string name="recovery_dialog_restore_title">Restore key backup</string>
+    <string name="recovery_dialog_restore_desc">Enter your 32-character recovery code to restore backed-up keys on this device. Recovery codes are never stored on the server.</string>
+    <string name="recovery_input_label">Recovery code</string>
+    <string name="recovery_input_placeholder">XXXX-XXXX-XXXX-XXXX-…</string>
+    <string name="recovery_action_restore">Restore</string>
+    <string name="recovery_restored_snackbar">Key backup restored</string>
+    <string name="recovery_error_invalid">Invalid recovery code. Check the characters and try again.</string>
+    <string name="recovery_action_reset_new">Lost code? Create new key</string>
     <string name="settings_section_privacy">Privacy</string>
     <string name="settings_online_status_title">Online status</string>
     <string name="settings_online_status_subtitle">Show others when you are active</string>
@@ -133,4 +140,25 @@
     <string name="logout_confirm_title">Log out of SecureChat?</string>
     <string name="logout_confirm_message">You can sign back in anytime with your Google account.</string>
     <string name="logout_confirm_action">Log out</string>
+
+    <!-- Navigation Tabs -->
+    <string name="tab_chats">Chats</string>
+    <string name="tab_calls">Calls</string>
+    <string name="tab_settings">Settings</string>
+
+    <!-- Calls -->
+    <string name="calls_title">Calls</string>
+    <string name="empty_calls_title">No recent calls</string>
+    <string name="empty_calls_subtitle">Audio and video calls you place or receive appear here.</string>
+    <string name="error_loading_calls">Could not load call history.</string>
+    <string name="call_type_voice">Voice call</string>
+    <string name="call_type_video">Video call</string>
+    <string name="call_direction_outgoing">Outgoing</string>
+    <string name="call_direction_incoming">Incoming</string>
+
+    <!-- Notifications -->
+    <string name="notification_channel_messages">Messages &amp; Calls</string>
+    <string name="notification_new_message">You have a new message</string>
+    <string name="notification_incoming_call">Incoming call</string>
+    <string name="notification_public_body">New activity</string>
 </resources>

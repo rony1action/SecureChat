@@ -12,7 +12,7 @@ firebaseBom = "34.11.0"
 navigationCompose = "2.9.7"
 coilCompose = "2.7.0"
 googleServices = "4.4.4"
-zegoUikit = "3.9.11"
+zegoUikit = "3.0.4"
 playServicesAuth = "21.5.1"
 datastorePreferences = "1.1.4"
 
@@ -37,9 +37,10 @@ androidx-compose-ui-test-manifest = { group = "androidx.compose.ui", name = "ui-
 firebase-bom = { group = "com.google.firebase", name = "firebase-bom", version.ref = "firebaseBom" }
 firebase-auth = { group = "com.google.firebase", name = "firebase-auth" }
 firebase-firestore = { group = "com.google.firebase", name = "firebase-firestore" }
+firebase-messaging = { group = "com.google.firebase", name = "firebase-messaging" }
 navigation-compose = { group = "androidx.navigation", name = "navigation-compose", version.ref = "navigationCompose" }
 coil-compose = { group = "io.coil-kt", name = "coil-compose", version.ref = "coilCompose" }
-zego-uikit = { group = "com.github.ZEGOCLOUD", name = "zego_uikit_prebuilt_call_android", version.ref = "zegoUikit" }
+zego-uikit = { group = "im.zego", name = "zego_uikit_prebuilt_call_android", version.ref = "zegoUikit" }
 google-auth = { group = "com.google.android.gms", name = "play-services-auth", version.ref = "playServicesAuth" }
 
 [plugins]

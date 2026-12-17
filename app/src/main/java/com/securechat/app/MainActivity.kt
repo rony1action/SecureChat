@@ -1,8 +1,13 @@
 package com.securechat.app
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -28,10 +33,10 @@ import androidx.navigation.navArgument
 import com.securechat.app.data.FirebaseConfig
 import com.securechat.app.data.repository.ChatRepository
 import com.securechat.app.service.CallService
-import com.securechat.app.ui.screen.ChatListScreen
+import com.securechat.app.service.SecureChatMessagingService
 import com.securechat.app.ui.screen.ChatWindowScreen
+import com.securechat.app.ui.screen.HomeScreen
 import com.securechat.app.ui.screen.LoginScreen
-import com.securechat.app.ui.screen.SettingsScreen
 import com.securechat.app.ui.theme.SecureChatTheme
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
@@ -40,13 +45,20 @@ import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 
 class MainActivity : ComponentActivity() {
     private lateinit var auth: FirebaseAuth
     private val repository = ChatRepository.instance
     private var isSigningIn by mutableStateOf(false)
     private var signInErrorMessage by mutableStateOf<String?>(null)
+    private var pendingNotificationTarget by mutableStateOf<Pair<String, String>?>(null)
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
 
     private val googleSignInLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -70,8 +82,8 @@ class MainActivity : ComponentActivity() {
                     if (user != null) {
                         lifecycleScope.launch {
                             repository.ensureUserDocument(user)
+                            initZego(user)
                         }
-                        initZego(user.uid, user.displayName ?: "User")
                     }
                 } else {
                     signInErrorMessage = getString(R.string.login_error_generic)
@@ -97,10 +109,14 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         auth = FirebaseAuth.getInstance()
+        SecureChatMessagingService.ensureNotificationChannel(this)
+        pendingNotificationTarget = extractNotificationTarget(intent)
 
         val initialUser = auth.currentUser
         if (initialUser != null) {
-            initZego(initialUser.uid, initialUser.displayName ?: "User")
+            lifecycleScope.launch {
+                initZego(initialUser)
+            }
         }
 
         setContent {
@@ -124,7 +140,7 @@ class MainActivity : ComponentActivity() {
                                         popUpTo(0) { inclusive = true }
                                     }
                                 } else {
-                                    navController.navigate("chatList") {
+                                    navController.navigate("home") {
                                         popUpTo("login") { inclusive = true }
                                     }
                                 }
@@ -134,10 +150,29 @@ class MainActivity : ComponentActivity() {
                         onDispose { auth.removeAuthStateListener(listener) }
                     }
 
-                    // Ensure Firestore user doc exists whenever a signed-in user is active
+                    // Ensure Firestore user doc exists, request notification permission, and sync FCM token
                     LaunchedEffect(currentUser?.uid) {
                         currentUser?.let { user ->
                             repository.ensureUserDocument(user)
+                            requestNotificationsIfNeeded()
+                            runCatching {
+                                val fcmToken = FirebaseMessaging.getInstance().token.await()
+                                repository.registerFcmToken(fcmToken)
+                            }
+                        }
+                    }
+
+                    // Open specific conversation when user taps a push notification
+                    LaunchedEffect(currentUser?.uid, pendingNotificationTarget) {
+                        val target = pendingNotificationTarget
+                        if (currentUser != null && target != null) {
+                            val (chatId, otherUserId) = target
+                            pendingNotificationTarget = null
+                            val encodedChatId = Uri.encode(chatId)
+                            val encodedOtherUserId = Uri.encode(otherUserId)
+                            navController.navigate("chatWindow/$encodedChatId?otherUserId=$encodedOtherUserId") {
+                                launchSingleTop = true
+                            }
                         }
                     }
 
@@ -159,7 +194,7 @@ class MainActivity : ComponentActivity() {
 
                     NavHost(
                         navController = navController,
-                        startDestination = if (currentUser != null) "chatList" else "login",
+                        startDestination = if (currentUser != null) "home" else "login",
                         enterTransition = {
                             slideIntoContainer(
                                 AnimatedContentTransitionScope.SlideDirection.Start,
@@ -194,8 +229,8 @@ class MainActivity : ComponentActivity() {
                                 errorMessage = signInErrorMessage
                             )
                         }
-                        composable("chatList") {
-                            ChatListScreen(
+                        composable("home") {
+                            HomeScreen(
                                 onChatClick = { chat ->
                                     val otherUserId = chat.participants.find { it != auth.currentUser?.uid } ?: ""
                                     val encodedChatId = Uri.encode(chat.id)
@@ -204,9 +239,16 @@ class MainActivity : ComponentActivity() {
                                         launchSingleTop = true
                                     }
                                 },
-                                onSettingsClick = {
-                                    navController.navigate("settings") {
-                                        launchSingleTop = true
+                                onLogoutClick = {
+                                    scope.launch {
+                                        repository.updateOnlineStatus(false)
+                                        repository.unregisterFcmToken()
+                                        CallService.unInit()
+                                        repository.clearSessionCaches()
+                                        val gso = getGoogleSignInOptions()
+                                        GoogleSignIn.getClient(this@MainActivity, gso).signOut().addOnCompleteListener {
+                                            auth.signOut()
+                                        }
                                     }
                                 }
                             )
@@ -227,22 +269,6 @@ class MainActivity : ComponentActivity() {
                                 chatId = chatId,
                                 otherUserId = otherUserId,
                                 onBackClick = { navController.popBackStack() }
-                            )
-                        }
-                        composable("settings") {
-                            SettingsScreen(
-                                onBackClick = { navController.popBackStack() },
-                                onLogoutClick = {
-                                    scope.launch {
-                                        repository.updateOnlineStatus(false)
-                                        CallService.unInit()
-                                        repository.clearSessionCaches()
-                                        val gso = getGoogleSignInOptions()
-                                        GoogleSignIn.getClient(this@MainActivity, gso).signOut().addOnCompleteListener {
-                                            auth.signOut()
-                                        }
-                                    }
-                                }
                             )
                         }
                     }
@@ -268,14 +294,36 @@ class MainActivity : ComponentActivity() {
             .build()
     }
 
-    private fun initZego(uid: String, name: String) {
-        CallService.init(
+    private suspend fun initZego(user: com.google.firebase.auth.FirebaseUser) {
+        CallService.initForUser(
             application = application,
-            appID = 494321620,
-            appSign = "db8c17a04a07cf02c03c11a8ac3f755b5bffe03eeb7f224d7bc19471ae36c2d9",
-            userID = uid,
-            userName = name
+            user = user,
+            isDebugBuild = BuildConfig.DEBUG,
+            appId = BuildConfig.ZEGO_APP_ID,
+            debugAppSign = BuildConfig.ZEGO_APP_SIGN,
+            tokenEndpoint = BuildConfig.ZEGO_TOKEN_ENDPOINT
         )
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractNotificationTarget(intent)?.let { pendingNotificationTarget = it }
+    }
+
+    private fun extractNotificationTarget(intent: Intent?): Pair<String, String>? {
+        val chatId = intent?.getStringExtra(SecureChatMessagingService.EXTRA_CHAT_ID)?.takeIf { it.isNotBlank() }
+            ?: return null
+        val otherUid = intent.getStringExtra(SecureChatMessagingService.EXTRA_OTHER_USER_ID).orEmpty()
+        return chatId to otherUid
+    }
+
+    private fun requestNotificationsIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     override fun onDestroy() {

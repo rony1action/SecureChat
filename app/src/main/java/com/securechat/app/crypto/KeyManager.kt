@@ -20,15 +20,16 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Manages per-user EC P-256 identity keys wrapped locally with Android Keystore AES-256-GCM
- * (API 23+ / minSdk 29+), supports encrypted multi-device key vault recovery & archived
- * historical keys, and caches derived conversation keys in memory.
+ * Manages per-user EC P-256 identity keys and local-only recovery codes wrapped with
+ * Android Keystore AES-256-GCM (minSdk 29+), and caches derived conversation keys in memory.
+ * No weak server-derivable vaults are used; remote key backup restoration requires the user's
+ * high-entropy recovery code.
  */
 object KeyManager {
-    data class RemoteKeyVault(
-        val publicKey: String = "",
-        val keyVault: String = "",
-        val keyVaults: Map<String, String> = emptyMap()
+    data class RecoveryRotationResult(
+        val keyPair: KeyPair,
+        val publicKeyB64: String,
+        val recoveryCode: String
     )
 
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
@@ -39,6 +40,10 @@ object KeyManager {
     private const val PREF_PRIV_IV_PREFIX = "priv_iv_"
     private const val PREF_HIST_CT_PREFIX = "hist_ct_"
     private const val PREF_HIST_IV_PREFIX = "hist_iv_"
+    private const val PREF_ROTATED_V2_PREFIX = "rot_v2_"
+    private const val PREF_RECOVERY_CT_PREFIX = "rec_ct_"
+    private const val PREF_RECOVERY_IV_PREFIX = "rec_iv_"
+    private const val PREF_NEEDS_RESTORE_PREFIX = "needs_restore_"
 
     @Volatile
     private var appContext: Context? = null
@@ -54,116 +59,199 @@ object KeyManager {
         }
     }
 
-    suspend fun getOrCreateIdentityKeyPair(
-        uid: String,
-        vaultContext: String = "",
-        remoteVaultSupplier: (suspend () -> RemoteKeyVault?)? = null
-    ): KeyPair? = withContext(Dispatchers.IO) {
+    fun hasRotatedV2Identity(uid: String): Boolean {
+        if (uid.isBlank()) return false
+        val prefs = appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) ?: return false
+        return prefs.getBoolean("$PREF_ROTATED_V2_PREFIX$uid", false) &&
+            loadStoredKeyPair(prefs, uid) != null
+    }
+
+    fun hasLegacyLocalIdentity(uid: String): Boolean {
+        if (uid.isBlank()) return false
+        val prefs = appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) ?: return false
+        return !prefs.getBoolean("$PREF_ROTATED_V2_PREFIX$uid", false) &&
+            loadStoredKeyPair(prefs, uid) != null
+    }
+
+    fun needsRecoveryRestore(uid: String): Boolean {
+        if (uid.isBlank()) return false
+        val prefs = appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) ?: return false
+        return prefs.getBoolean("$PREF_NEEDS_RESTORE_PREFIX$uid", false) && !hasRotatedV2Identity(uid)
+    }
+
+    fun setNeedsRecoveryRestore(uid: String, needed: Boolean) {
+        if (uid.isBlank()) return
+        val prefs = appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) ?: return
+        prefs.edit().putBoolean("$PREF_NEEDS_RESTORE_PREFIX$uid", needed).apply()
+    }
+
+    suspend fun getLocalIdentityKeyPair(uid: String): KeyPair? = withContext(Dispatchers.IO) {
         if (uid.isBlank()) return@withContext null
         identityCache[uid]?.let { return@withContext it }
 
         val ctx = appContext ?: return@withContext null
         keyMutex.withLock {
             identityCache[uid]?.let { return@withLock it }
-
             val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            val localExisting = loadStoredKeyPair(prefs, uid)
-            if (localExisting != null) {
-                val localPub = E2eeCrypto.encodePublicKey(localExisting.public)
-                identityCache[uid] = localExisting
-                publicKeyB64Cache[uid] = localPub
-                privateKeyByPubCache["$uid|$localPub"] = localExisting.private
-                saveHistoricalKey(prefs, uid, localPub, localExisting.private)
-                return@withLock localExisting
-            }
+            if (!prefs.getBoolean("$PREF_ROTATED_V2_PREFIX$uid", false)) return@withLock null
+            val existing = loadStoredKeyPair(prefs, uid) ?: return@withLock null
+            val pubB64 = E2eeCrypto.encodePublicKey(existing.public)
+            identityCache[uid] = existing
+            publicKeyB64Cache[uid] = pubB64
+            privateKeyByPubCache["$uid|$pubB64"] = existing.private
+            saveHistoricalKey(prefs, uid, pubB64, existing.private)
+            existing
+        }
+    }
 
-            // Try recovering from remote encrypted vault before generating a brand-new keypair.
-            val remote = if (vaultContext.isNotBlank()) remoteVaultSupplier?.invoke() else null
-            val activeRemoteVault = remote?.let {
-                it.keyVaults[it.publicKey]?.takeIf { v -> v.isNotBlank() } ?: it.keyVault
-            }.orEmpty()
-            if (remote != null && remote.publicKey.isNotBlank() && activeRemoteVault.isNotBlank()) {
-                val recovered = E2eeCrypto.unwrapKeyPairFromVault(
-                    publicKeyB64 = remote.publicKey,
-                    vaultPayload = activeRemoteVault,
-                    uid = uid,
-                    vaultContext = vaultContext
-                )
-                if (recovered != null) {
-                    saveWrappedKeyPair(prefs, uid, recovered)
-                    saveHistoricalKey(prefs, uid, remote.publicKey, recovered.private)
-                    importRemoteKeyHistory(prefs, uid, remote, vaultContext)
-                    identityCache[uid] = recovered
-                    publicKeyB64Cache[uid] = remote.publicKey
-                    privateKeyByPubCache["$uid|${remote.publicKey}"] = recovered.private
-                    return@withLock recovered
+    suspend fun getOrCreateIdentityKeyPair(uid: String): KeyPair? = withContext(Dispatchers.IO) {
+        if (uid.isBlank()) return@withContext null
+        identityCache[uid]?.let { return@withContext it }
+
+        val ctx = appContext ?: return@withContext null
+        keyMutex.withLock {
+            identityCache[uid]?.let { return@withLock it }
+            val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val rotatedV2 = prefs.getBoolean("$PREF_ROTATED_V2_PREFIX$uid", false)
+            if (rotatedV2) {
+                loadStoredKeyPair(prefs, uid)?.let { existing ->
+                    val pubB64 = E2eeCrypto.encodePublicKey(existing.public)
+                    identityCache[uid] = existing
+                    publicKeyB64Cache[uid] = pubB64
+                    privateKeyByPubCache["$uid|$pubB64"] = existing.private
+                    saveHistoricalKey(prefs, uid, pubB64, existing.private)
+                    return@withLock existing
                 }
             }
-
-            val generated = E2eeCrypto.generateIdentityKeyPair()
-            val genPub = E2eeCrypto.encodePublicKey(generated.public)
-            saveWrappedKeyPair(prefs, uid, generated)
-            saveHistoricalKey(prefs, uid, genPub, generated.private)
-            if (remote != null && vaultContext.isNotBlank()) {
-                importRemoteKeyHistory(prefs, uid, remote, vaultContext)
+            if (prefs.getBoolean("$PREF_NEEDS_RESTORE_PREFIX$uid", false)) {
+                return@withLock null
             }
-            identityCache[uid] = generated
-            publicKeyB64Cache[uid] = genPub
-            privateKeyByPubCache["$uid|$genPub"] = generated.private
-            generated
+            rotateIdentityKeyPairLocked(prefs, uid).keyPair
+        }
+    }
+
+    suspend fun rotateIdentityKeyPair(uid: String): RecoveryRotationResult? = withContext(Dispatchers.IO) {
+        if (uid.isBlank()) return@withContext null
+        val ctx = appContext ?: return@withContext null
+        keyMutex.withLock {
+            val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            rotateIdentityKeyPairLocked(prefs, uid)
+        }
+    }
+
+    private fun rotateIdentityKeyPairLocked(
+        prefs: SharedPreferences,
+        uid: String
+    ): RecoveryRotationResult {
+        // Keep any existing local key archived solely inside Android Keystore on this device
+        // so pre-rotation local history remains readable here, while retiring it from use.
+        loadStoredKeyPair(prefs, uid)?.let { oldPair ->
+            val oldPub = E2eeCrypto.encodePublicKey(oldPair.public)
+            saveHistoricalKey(prefs, uid, oldPub, oldPair.private)
+            privateKeyByPubCache["$uid|$oldPub"] = oldPair.private
+        }
+
+        val generated = E2eeCrypto.generateIdentityKeyPair()
+        val genPub = E2eeCrypto.encodePublicKey(generated.public)
+        val recoveryCode = E2eeCrypto.generateRecoveryCode()
+
+        saveWrappedKeyPair(prefs, uid, generated)
+        saveHistoricalKey(prefs, uid, genPub, generated.private)
+        saveRecoveryCodeLocked(prefs, uid, recoveryCode)
+        prefs.edit()
+            .putBoolean("$PREF_ROTATED_V2_PREFIX$uid", true)
+            .putBoolean("$PREF_NEEDS_RESTORE_PREFIX$uid", false)
+            .apply()
+
+        identityCache[uid] = generated
+        publicKeyB64Cache[uid] = genPub
+        privateKeyByPubCache["$uid|$genPub"] = generated.private
+        invalidateDerivedKeyCache(uid)
+        return RecoveryRotationResult(generated, genPub, recoveryCode)
+    }
+
+    suspend fun getLocalRecoveryCode(uid: String): String? = withContext(Dispatchers.IO) {
+        if (uid.isBlank()) return@withContext null
+        val ctx = appContext ?: return@withContext null
+        keyMutex.withLock {
+            val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            if (!prefs.getBoolean("$PREF_ROTATED_V2_PREFIX$uid", false)) return@withLock null
+            loadRecoveryCodeLocked(prefs, uid)
+        }
+    }
+
+    suspend fun getOrCreateLocalRecoveryCode(uid: String): String? = withContext(Dispatchers.IO) {
+        if (uid.isBlank()) return@withContext null
+        val ctx = appContext ?: return@withContext null
+        keyMutex.withLock {
+            val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            loadRecoveryCodeLocked(prefs, uid) ?: E2eeCrypto.generateRecoveryCode().also { code ->
+                saveRecoveryCodeLocked(prefs, uid, code)
+            }
+        }
+    }
+
+    suspend fun restoreIdentityFromRecoveryCode(
+        uid: String,
+        remotePublicKeyB64: String,
+        remoteVaultPayload: String,
+        recoveryCode: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (uid.isBlank() || remotePublicKeyB64.isBlank() || remoteVaultPayload.isBlank()) {
+            return@withContext false
+        }
+        val formattedCode = E2eeCrypto.formatRecoveryCode(recoveryCode) ?: return@withContext false
+        val recovered = E2eeCrypto.unwrapKeyPairWithRecoveryCode(
+            publicKeyB64 = remotePublicKeyB64,
+            vaultPayload = remoteVaultPayload,
+            uid = uid,
+            recoveryCode = formattedCode
+        ) ?: return@withContext false
+
+        val ctx = appContext ?: return@withContext false
+        keyMutex.withLock {
+            val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            saveWrappedKeyPair(prefs, uid, recovered)
+            saveHistoricalKey(prefs, uid, remotePublicKeyB64, recovered.private)
+            saveRecoveryCodeLocked(prefs, uid, formattedCode)
+            prefs.edit()
+                .putBoolean("$PREF_ROTATED_V2_PREFIX$uid", true)
+                .putBoolean("$PREF_NEEDS_RESTORE_PREFIX$uid", false)
+                .apply()
+
+            identityCache[uid] = recovered
+            publicKeyB64Cache[uid] = remotePublicKeyB64
+            privateKeyByPubCache["$uid|$remotePublicKeyB64"] = recovered.private
+            invalidateDerivedKeyCache(uid)
+            true
         }
     }
 
     suspend fun getPrivateKeyForPublicKey(
         uid: String,
-        expectedPublicKeyB64: String,
-        vaultContext: String = "",
-        remoteVaultSupplier: (suspend () -> RemoteKeyVault?)? = null
+        expectedPublicKeyB64: String
     ): PrivateKey? = withContext(Dispatchers.IO) {
         if (uid.isBlank()) return@withContext null
         if (expectedPublicKeyB64.isBlank()) {
-            return@withContext getOrCreateIdentityKeyPair(uid, vaultContext, remoteVaultSupplier)?.private
+            return@withContext getLocalIdentityKeyPair(uid)?.private
         }
 
         privateKeyByPubCache["$uid|$expectedPublicKeyB64"]?.let { return@withContext it }
 
-        val active = getOrCreateIdentityKeyPair(uid, vaultContext, remoteVaultSupplier)
+        val active = getLocalIdentityKeyPair(uid)
         if (active != null && E2eeCrypto.encodePublicKey(active.public) == expectedPublicKeyB64) {
             return@withContext active.private
         }
 
-        val ctx = appContext ?: return@withContext active?.private
+        val ctx = appContext ?: return@withContext null
         keyMutex.withLock {
             privateKeyByPubCache["$uid|$expectedPublicKeyB64"]?.let { return@withLock it }
-
             val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             loadHistoricalKey(prefs, uid, expectedPublicKeyB64)?.let { archivedPriv ->
                 privateKeyByPubCache["$uid|$expectedPublicKeyB64"] = archivedPriv
                 return@withLock archivedPriv
             }
-
-            if (vaultContext.isNotBlank() && remoteVaultSupplier != null) {
-                val remote = remoteVaultSupplier.invoke()
-                if (remote != null) {
-                    val payload = remote.keyVaults[expectedPublicKeyB64]
-                        ?: if (remote.publicKey == expectedPublicKeyB64) remote.keyVault else null
-                    if (!payload.isNullOrBlank()) {
-                        val recovered = E2eeCrypto.unwrapKeyPairFromVault(
-                            publicKeyB64 = expectedPublicKeyB64,
-                            vaultPayload = payload,
-                            uid = uid,
-                            vaultContext = vaultContext
-                        )
-                        if (recovered != null) {
-                            saveHistoricalKey(prefs, uid, expectedPublicKeyB64, recovered.private)
-                            privateKeyByPubCache["$uid|$expectedPublicKeyB64"] = recovered.private
-                            return@withLock recovered.private
-                        }
-                    }
-                }
-            }
-
-            active?.private
+            null
         }
     }
 
@@ -171,6 +259,7 @@ object KeyManager {
         if (uid.isBlank()) return null
         publicKeyB64Cache[uid]?.let { return it }
         val prefs = appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) ?: return null
+        if (!prefs.getBoolean("$PREF_ROTATED_V2_PREFIX$uid", false)) return null
         return prefs.getString("$PREF_PUBLIC_PREFIX$uid", null)?.also {
             publicKeyB64Cache[uid] = it
         }
@@ -180,9 +269,7 @@ object KeyManager {
         myUid: String,
         otherUid: String,
         peerPublicKeyB64: String,
-        expectedMyPublicKeyB64: String = "",
-        vaultContext: String = "",
-        remoteVaultSupplier: (suspend () -> RemoteKeyVault?)? = null
+        expectedMyPublicKeyB64: String = ""
     ): SecretKey? {
         if (myUid.isBlank() || otherUid.isBlank() || peerPublicKeyB64.isBlank()) return null
         val cacheKey = "$myUid|$otherUid|$expectedMyPublicKeyB64|$peerPublicKeyB64"
@@ -190,9 +277,7 @@ object KeyManager {
 
         val myPrivateKey = getPrivateKeyForPublicKey(
             uid = myUid,
-            expectedPublicKeyB64 = expectedMyPublicKeyB64,
-            vaultContext = vaultContext,
-            remoteVaultSupplier = remoteVaultSupplier
+            expectedPublicKeyB64 = expectedMyPublicKeyB64
         ) ?: return null
 
         val derived = E2eeCrypto.deriveConversationKey(
@@ -217,19 +302,35 @@ object KeyManager {
         derivedKeyCache.clear()
     }
 
-    private fun importRemoteKeyHistory(
-        prefs: SharedPreferences,
-        uid: String,
-        remote: RemoteKeyVault,
-        vaultContext: String
-    ) {
-        remote.keyVaults.forEach { (pubB64, payload) ->
-            val recovered = E2eeCrypto.unwrapKeyPairFromVault(pubB64, payload, uid, vaultContext)
-            if (recovered != null) {
-                saveHistoricalKey(prefs, uid, pubB64, recovered.private)
-                privateKeyByPubCache["$uid|$pubB64"] = recovered.private
-            }
+    private fun saveRecoveryCodeLocked(prefs: SharedPreferences, uid: String, recoveryCode: String) {
+        encryptWithMasterKeyRetry { masterKey ->
+            val plain = recoveryCode.toByteArray(Charsets.UTF_8)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, masterKey)
+            val encrypted = cipher.doFinal(plain)
+            plain.fill(0)
+
+            prefs.edit()
+                .putString("$PREF_RECOVERY_CT_PREFIX$uid", Base64.encodeToString(encrypted, Base64.NO_WRAP))
+                .putString("$PREF_RECOVERY_IV_PREFIX$uid", Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+                .apply()
         }
+    }
+
+    private fun loadRecoveryCodeLocked(prefs: SharedPreferences, uid: String): String? {
+        val ctB64 = prefs.getString("$PREF_RECOVERY_CT_PREFIX$uid", null) ?: return null
+        val ivB64 = prefs.getString("$PREF_RECOVERY_IV_PREFIX$uid", null) ?: return null
+        return runCatching {
+            val masterKey = getOrCreateMasterKey()
+            val iv = Base64.decode(ivB64, Base64.NO_WRAP)
+            val ct = Base64.decode(ctB64, Base64.NO_WRAP)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, masterKey, GCMParameterSpec(128, iv))
+            val plain = cipher.doFinal(ct)
+            val code = String(plain, Charsets.UTF_8)
+            plain.fill(0)
+            E2eeCrypto.formatRecoveryCode(code)
+        }.getOrNull()
     }
 
     private fun loadStoredKeyPair(prefs: SharedPreferences, uid: String): KeyPair? {

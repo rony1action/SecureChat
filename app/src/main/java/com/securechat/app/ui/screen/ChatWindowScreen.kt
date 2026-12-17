@@ -1,7 +1,13 @@
 package com.securechat.app.ui.screen
 
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -44,6 +50,8 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Call
+import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -78,6 +86,7 @@ import com.securechat.app.data.model.Message
 import com.securechat.app.data.model.MessageReaction
 import com.securechat.app.data.model.UserProfile
 import com.securechat.app.data.repository.ChatRepository
+import com.securechat.app.service.CallService
 import com.securechat.app.ui.components.AnimatedFeelingEmoji
 import com.securechat.app.ui.components.EmptyState
 import com.securechat.app.ui.components.ErrorState
@@ -167,6 +176,9 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
     val imageErrorText = stringResource(R.string.error_image_processing)
     val sendErrorText = stringResource(R.string.error_sending_message)
     val sendPermissionErrorText = stringResource(R.string.error_sending_permission)
+    val callUnavailableText = stringResource(R.string.label_call_unavailable)
+    val callFailedText = stringResource(R.string.error_call_failed)
+    val callPermissionText = stringResource(R.string.error_call_permission)
 
     val currentUser = repository.getCurrentUser()
     val currentUserId = currentUser?.uid ?: ""
@@ -182,6 +194,63 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
     }
     var isOtherTyping by remember(chatId, otherUserId) { mutableStateOf(false) }
     var hasTypedRecently by remember(chatId) { mutableStateOf(false) }
+
+    var pendingVideoCall by remember { mutableStateOf(false) }
+
+    fun initiateZegoCall(isVideoCall: Boolean) {
+        if (!CallService.isCallServiceReady()) {
+            scope.launch { snackbarHostState.showSnackbar(callUnavailableText) }
+            return
+        }
+        val activity = context.findActivity()
+        CallService.startCallInvitation(
+            activity = activity,
+            targetUserId = otherUserId,
+            targetUserName = otherUser?.displayName.orEmpty(),
+            isVideoCall = isVideoCall,
+            onError = { msg ->
+                scope.launch { snackbarHostState.showSnackbar(msg ?: callFailedText) }
+            }
+        )
+        scope.launch { repository.recordCall(otherUserId, isVideoCall) }
+    }
+
+    val callPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val micGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val camGranted = !pendingVideoCall ||
+            grants[Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (micGranted && camGranted) {
+            initiateZegoCall(pendingVideoCall)
+        } else {
+            scope.launch { snackbarHostState.showSnackbar(callPermissionText) }
+        }
+    }
+
+    fun requestAndStartCall(isVideoCall: Boolean) {
+        if (otherUserId.isBlank()) return
+        if (!CallService.isCallServiceReady()) {
+            scope.launch { snackbarHostState.showSnackbar(callUnavailableText) }
+            return
+        }
+        val needed = buildList {
+            if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+            if (isVideoCall && ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                add(Manifest.permission.CAMERA)
+            }
+        }
+        if (needed.isEmpty()) {
+            initiateZegoCall(isVideoCall)
+        } else {
+            pendingVideoCall = isVideoCall
+            callPermissionLauncher.launch(needed.toTypedArray())
+        }
+    }
 
     val imagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -363,6 +432,8 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
         snackbarHostState = snackbarHostState,
         onBackClick = onBackClick,
         onRetryLoadMessages = { messagesRetryKey++ },
+        onAudioCallClick = if (otherUserId.isNotBlank()) ({ requestAndStartCall(false) }) else null,
+        onVideoCallClick = if (otherUserId.isNotBlank()) ({ requestAndStartCall(true) }) else null,
         onPickImageClick = { imagePickerLauncher.launch("image/*") },
         onSendMessage = {
             val trimmed = text.trim()
@@ -424,6 +495,8 @@ internal fun ChatWindowContent(
     snackbarHostState: SnackbarHostState,
     onBackClick: () -> Unit,
     onRetryLoadMessages: () -> Unit,
+    onAudioCallClick: (() -> Unit)? = null,
+    onVideoCallClick: (() -> Unit)? = null,
     onPickImageClick: () -> Unit,
     onSendMessage: () -> Unit,
     onRetryFailedMessage: (ChatTimelineItem.MessageEntry) -> Unit,
@@ -640,6 +713,32 @@ internal fun ChatWindowContent(
                                     contentDescription = stringResource(R.string.action_back),
                                     tint = colors.onTelegramHeader
                                 )
+                            }
+                        },
+                        actions = {
+                            if (otherUserId.isNotBlank()) {
+                                IconButton(
+                                    onClick = { onAudioCallClick?.invoke() },
+                                    enabled = onAudioCallClick != null,
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Call,
+                                        contentDescription = stringResource(R.string.cd_audio_call),
+                                        tint = colors.onTelegramHeader
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { onVideoCallClick?.invoke() },
+                                    enabled = onVideoCallClick != null,
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Videocam,
+                                        contentDescription = stringResource(R.string.cd_video_call),
+                                        tint = colors.onTelegramHeader
+                                    )
+                                }
                             }
                         },
                         colors = TopAppBarDefaults.topAppBarColors(
@@ -1404,4 +1503,10 @@ fun Modifier.chatBackgroundPattern(color: Color) = this.drawWithCache {
             }
         }
     }
+}
+
+private tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
 }

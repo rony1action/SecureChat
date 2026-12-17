@@ -25,10 +25,13 @@ import javax.crypto.spec.SecretKeySpec
  */
 object E2eeCrypto {
     const val E2EE_PREFIX = "e2ee:v1:"
-    const val VAULT_PREFIX = "vlt:v1:"
+    const val VAULT_V2_PREFIX = "vlt:v2:"
     private const val CURVE_NAME = "secp256r1"
     private const val GCM_IV_BYTES = 12
     private const val GCM_TAG_BITS = 128
+    private const val VAULT_SALT_BYTES = 16
+    private const val RECOVERY_CODE_CHARS = 32
+    private const val RECOVERY_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
     private const val AES_KEY_BYTES = 32
     private val HKDF_SALT = "SecureChat-E2EE-v1-salt".toByteArray(StandardCharsets.UTF_8)
     private val secureRandom = SecureRandom()
@@ -144,10 +147,64 @@ object E2eeCrypto {
      * Encrypts an EC identity KeyPair into a portable UID-bound AES-256-GCM vault envelope
      * so additional devices or app reinstalls for the same user can recover their identity key.
      */
-    fun wrapKeyPairForVault(keyPair: KeyPair, uid: String, vaultContext: String): String {
+    /**
+     * Generates a 160-bit random recovery code (32 Crockford Base32 characters in 8 groups of 4).
+     * This secret is held only by the user and never stored on the server.
+     */
+    fun generateRecoveryCode(): String {
+        val raw = ByteArray(20)
+        secureRandom.nextBytes(raw)
+        return try {
+            val sb = StringBuilder(RECOVERY_CODE_CHARS + 7)
+            var buffer = 0
+            var bitsLeft = 0
+            for (b in raw) {
+                buffer = (buffer shl 8) or (b.toInt() and 0xFF)
+                bitsLeft += 8
+                while (bitsLeft >= 5) {
+                    val idx = (buffer ushr (bitsLeft - 5)) and 0x1F
+                    bitsLeft -= 5
+                    if (sb.length % 5 == 4) sb.append('-')
+                    sb.append(RECOVERY_ALPHABET[idx])
+                }
+            }
+            sb.toString()
+        } finally {
+            raw.fill(0)
+        }
+    }
+
+    /**
+     * Normalizes a user-entered recovery code (strips hyphens/whitespace, uppercases, maps O->0, I/L->1)
+     * and returns null if it does not contain exactly 32 valid Crockford Base32 characters (160 bits).
+     */
+    fun normalizeRecoveryCode(input: String): String? {
+        val normalized = StringBuilder(RECOVERY_CODE_CHARS)
+        for (ch in input) {
+            if (ch == '-' || ch.isWhitespace()) continue
+            val mapped = when (val upper = ch.uppercaseChar()) {
+                'O' -> '0'
+                'I', 'L' -> '1'
+                else -> upper
+            }
+            if (mapped !in RECOVERY_ALPHABET) return null
+            normalized.append(mapped)
+        }
+        return if (normalized.length == RECOVERY_CODE_CHARS) normalized.toString() else null
+    }
+
+    fun formatRecoveryCode(normalizedOrFormatted: String): String? {
+        val normalized = normalizeRecoveryCode(normalizedOrFormatted) ?: return null
+        return normalized.chunked(4).joinToString("-")
+    }
+
+    fun wrapKeyPairWithRecoveryCode(keyPair: KeyPair, uid: String, recoveryCode: String): String {
+        val normalizedCode = normalizeRecoveryCode(recoveryCode)
+            ?: throw IllegalArgumentException("Invalid recovery code format")
         val pubB64 = encodePublicKey(keyPair.public)
-        val wrappingKey = deriveVaultWrappingKey(uid, vaultContext)
-        val aad = "vault|$uid|$pubB64".toByteArray(StandardCharsets.UTF_8)
+        val salt = ByteArray(VAULT_SALT_BYTES).also { secureRandom.nextBytes(it) }
+        val wrappingKey = deriveRecoveryWrappingKey(uid, normalizedCode, salt)
+        val aad = "vault:v2|$uid|$pubB64".toByteArray(StandardCharsets.UTF_8)
         val iv = ByteArray(GCM_IV_BYTES).also { secureRandom.nextBytes(it) }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, wrappingKey, GCMParameterSpec(GCM_TAG_BITS, iv))
@@ -157,26 +214,30 @@ object E2eeCrypto {
         privBytes.fill(0)
 
         val encoder = Base64.getUrlEncoder().withoutPadding()
-        return VAULT_PREFIX + encoder.encodeToString(iv) + ":" + encoder.encodeToString(ciphertext)
+        return VAULT_V2_PREFIX +
+            encoder.encodeToString(salt) + ":" +
+            encoder.encodeToString(iv) + ":" +
+            encoder.encodeToString(ciphertext)
     }
 
-    fun unwrapKeyPairFromVault(
+    fun unwrapKeyPairWithRecoveryCode(
         publicKeyB64: String,
         vaultPayload: String,
         uid: String,
-        vaultContext: String
+        recoveryCode: String
     ): KeyPair? = runCatching {
-        if (publicKeyB64.isBlank() || !vaultPayload.startsWith(VAULT_PREFIX)) return@runCatching null
-        val body = vaultPayload.removePrefix(VAULT_PREFIX)
-        val sep = body.indexOf(':')
-        if (sep <= 0 || sep >= body.length - 1) return@runCatching null
+        if (publicKeyB64.isBlank() || !vaultPayload.startsWith(VAULT_V2_PREFIX)) return@runCatching null
+        val normalizedCode = normalizeRecoveryCode(recoveryCode) ?: return@runCatching null
+        val parts = vaultPayload.removePrefix(VAULT_V2_PREFIX).split(':')
+        if (parts.size != 3 || parts.any { it.isBlank() }) return@runCatching null
 
-        val iv = decodeFlexibleBase64(body.substring(0, sep))
-        val ciphertext = decodeFlexibleBase64(body.substring(sep + 1))
-        if (iv.size != GCM_IV_BYTES) return@runCatching null
+        val salt = decodeFlexibleBase64(parts[0])
+        val iv = decodeFlexibleBase64(parts[1])
+        val ciphertext = decodeFlexibleBase64(parts[2])
+        if (salt.size != VAULT_SALT_BYTES || iv.size != GCM_IV_BYTES) return@runCatching null
 
-        val wrappingKey = deriveVaultWrappingKey(uid, vaultContext)
-        val aad = "vault|$uid|$publicKeyB64".toByteArray(StandardCharsets.UTF_8)
+        val wrappingKey = deriveRecoveryWrappingKey(uid, normalizedCode, salt)
+        val aad = "vault:v2|$uid|$publicKeyB64".toByteArray(StandardCharsets.UTF_8)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, wrappingKey, GCMParameterSpec(GCM_TAG_BITS, iv))
         cipher.updateAAD(aad)
@@ -188,10 +249,10 @@ object E2eeCrypto {
         KeyPair(pubKey, privKey)
     }.getOrNull()
 
-    private fun deriveVaultWrappingKey(uid: String, vaultContext: String): SecretKey {
-        val ikm = "$uid|$vaultContext".toByteArray(StandardCharsets.UTF_8)
-        val info = "SecureChat-KeyVault-v1|$uid".toByteArray(StandardCharsets.UTF_8)
-        val keyBytes = hkdfSha256(ikm = ikm, salt = HKDF_SALT, info = info, length = AES_KEY_BYTES)
+    private fun deriveRecoveryWrappingKey(uid: String, normalizedCode: String, salt: ByteArray): SecretKey {
+        val ikm = normalizedCode.toByteArray(StandardCharsets.UTF_8)
+        val info = "SecureChat-RecoveryVault-v2|$uid".toByteArray(StandardCharsets.UTF_8)
+        val keyBytes = hkdfSha256(ikm = ikm, salt = salt, info = info, length = AES_KEY_BYTES)
         ikm.fill(0)
         return SecretKeySpec(keyBytes, "AES")
     }

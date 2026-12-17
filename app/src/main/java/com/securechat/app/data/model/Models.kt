@@ -15,7 +15,6 @@ data class UserProfile(
     @set:PropertyName("photoURL")
     var photoURL: String = "",
     val publicKey: String = "",
-    val keyVaults: Map<String, String> = emptyMap(),
     val status: String = "offline",
     val lastSeen: Timestamp = Timestamp.now(),
     val showOnlineStatus: Boolean = true,
@@ -34,6 +33,17 @@ data class Chat(
     val lastActivityAt: Timestamp
         get() = lastMessage?.timestamp ?: createdAt
 }
+
+@IgnoreExtraProperties
+data class CallRecord(
+    val id: String = "",
+    val participants: List<String> = emptyList(),
+    val callerId: String = "",
+    val calleeId: String = "",
+    val type: String = "voice",
+    val status: String = "initiated",
+    val timestamp: Timestamp = Timestamp.now()
+)
 
 @IgnoreExtraProperties
 data class LastMessage(
@@ -86,27 +96,31 @@ data class TypingStatus(
     val updatedAt: Timestamp = Timestamp.now()
 )
 
-fun getOptimizedGooglePhotoUrl(url: String?, email: String? = null, size: Int = 256): String {
-    if (url.isNullOrBlank() && email.isNullOrBlank()) return ""
+fun getOptimizedGooglePhotoUrl(
+    url: String?,
+    @Suppress("UNUSED_PARAMETER") email: String? = null,
+    size: Int = 256
+): String {
+    val raw = url?.trim().orEmpty()
+    if (raw.isBlank()) return ""
 
-    val photoUrl = if (!url.isNullOrBlank()) url else "https://www.google.com/s2/photos/profile/$email?sz=$size"
+    val qIdx = raw.indexOf('?')
+    val base = if (qIdx >= 0) raw.substring(0, qIdx) else raw
+    val query = if (qIdx >= 0) raw.substring(qIdx) else ""
 
-    return when {
-        photoUrl.contains("googleusercontent.com") -> {
-            if (photoUrl.contains("=s")) {
-                photoUrl.replace(Regex("=s\\d+(-c)?"), "=s$size-c")
-            } else {
-                "$photoUrl=s$size-c"
-            }
+    return if (base.contains("googleusercontent.com", ignoreCase = true)) {
+        val sizedBase = when {
+            Regex("=s\\d+(-c)?$").containsMatchIn(base) ->
+                base.replace(Regex("=s\\d+(-c)?$"), "=s$size-c")
+            base.contains("=s") ->
+                base.replace(Regex("=s\\d+(-c)?"), "=s$size-c")
+            query.isEmpty() ->
+                "$base=s$size-c"
+            else ->
+                base
         }
-        photoUrl.contains("google.com/s2/photos") -> {
-            if (photoUrl.contains("sz=")) {
-                photoUrl.replace(Regex("sz=\\d+"), "sz=$size")
-            } else {
-                val separator = if (photoUrl.contains("?")) "&" else "?"
-                "$photoUrl${separator}sz=$size"
-            }
-        }
-        else -> photoUrl
+        "$sizedBase$query"
+    } else {
+        raw
     }
 }

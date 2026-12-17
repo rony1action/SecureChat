@@ -47,3 +47,10 @@ Thumbs.db
 .cursor/
 __pycache__/
 *.pyc
+
+# Node & Firebase emulator local state
+node_modules/
+firestore-tests/node_modules/
+.firebase/
+firebase-debug.log*
+firestore-debug.log*

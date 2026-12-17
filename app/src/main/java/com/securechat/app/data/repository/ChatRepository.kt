@@ -189,35 +189,6 @@ class ChatRepository {
         )
     }
 
-    private suspend fun fetchRemoteKeyVault(uid: String, forceRefresh: Boolean = false): KeyManager.RemoteKeyVault? {
-        if (uid.isBlank()) return null
-        if (!forceRefresh) {
-            profileCache[uid]?.takeIf { it.publicKey.isNotBlank() && it.keyVaults.containsKey(it.publicKey) }?.let {
-                val activeVault = it.keyVaults[it.publicKey].orEmpty()
-                return KeyManager.RemoteKeyVault(
-                    publicKey = it.publicKey,
-                    keyVault = activeVault,
-                    keyVaults = it.keyVaults
-                )
-            }
-        }
-        return runCatching {
-            val doc = db.collection("users").document(uid).get().await()
-            val profile = doc.toUserProfileSafe()
-            if (profile != null) {
-                profileCache[uid] = profile
-                val activeVault = profile.keyVaults[profile.publicKey].orEmpty()
-                KeyManager.RemoteKeyVault(
-                    publicKey = profile.publicKey,
-                    keyVault = activeVault,
-                    keyVaults = profile.keyVaults
-                )
-            } else {
-                null
-            }
-        }.getOrNull()
-    }
-
     private suspend fun resolvePeerPublicKey(otherUserId: String, forceRefresh: Boolean = false): String {
         if (otherUserId.isBlank()) return ""
         if (!forceRefresh) {
@@ -257,9 +228,7 @@ class ChatRepository {
             myUid = myUid,
             otherUid = otherUserId,
             peerPublicKeyB64 = initialPeerKey,
-            expectedMyPublicKeyB64 = expectedMyPub,
-            vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
-            remoteVaultSupplier = { fetchRemoteKeyVault(myUid) }
+            expectedMyPublicKeyB64 = expectedMyPub
         )
         var decrypted = initialKey?.let { E2eeCrypto.decrypt(lastMessage.text, it, aad) }
 
@@ -274,9 +243,7 @@ class ChatRepository {
                 myUid = myUid,
                 otherUid = otherUserId,
                 peerPublicKeyB64 = freshPeerKey,
-                expectedMyPublicKeyB64 = expectedMyPub,
-                vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
-                remoteVaultSupplier = { fetchRemoteKeyVault(myUid, forceRefresh = true) }
+                expectedMyPublicKeyB64 = expectedMyPub
             )
             decrypted = retryKey?.let { E2eeCrypto.decrypt(lastMessage.text, it, aad) }
         }
@@ -322,9 +289,7 @@ class ChatRepository {
             myUid = myUid,
             otherUid = effectiveOtherUid,
             peerPublicKeyB64 = initialPeerKey,
-            expectedMyPublicKeyB64 = expectedMyPub,
-            vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
-            remoteVaultSupplier = { fetchRemoteKeyVault(myUid) }
+            expectedMyPublicKeyB64 = expectedMyPub
         )
 
         var failed = false
@@ -343,9 +308,7 @@ class ChatRepository {
                         myUid = myUid,
                         otherUid = effectiveOtherUid,
                         peerPublicKeyB64 = refreshedPeerKey,
-                        expectedMyPublicKeyB64 = expectedMyPub,
-                        vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
-                        remoteVaultSupplier = { fetchRemoteKeyVault(myUid, forceRefresh = true) }
+                        expectedMyPublicKeyB64 = expectedMyPub
                     )
                     dec = secretKey?.let { E2eeCrypto.decrypt(message.text, it, aad) }
                 }
@@ -377,9 +340,7 @@ class ChatRepository {
                         myUid = myUid,
                         otherUid = effectiveOtherUid,
                         peerPublicKeyB64 = refreshedPeerKey,
-                        expectedMyPublicKeyB64 = expectedMyPub,
-                        vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
-                        remoteVaultSupplier = { fetchRemoteKeyVault(myUid, forceRefresh = true) }
+                        expectedMyPublicKeyB64 = expectedMyPub
                     )
                     dec = secretKey?.let { E2eeCrypto.decrypt(rawImage, it, aad) }
                 }
@@ -418,9 +379,7 @@ class ChatRepository {
                                         myUid = myUid,
                                         otherUid = effectiveOtherUid,
                                         peerPublicKeyB64 = currentPeerPub,
-                                        expectedMyPublicKeyB64 = "",
-                                        vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
-                                        remoteVaultSupplier = { fetchRemoteKeyVault(myUid, forceRefresh = true) }
+                                        expectedMyPublicKeyB64 = ""
                                     )
                                 }
                             }
@@ -535,12 +494,8 @@ class ChatRepository {
         val messageRef = chatRef.collection("messages").document(effectiveMsgId)
         val timestamp = Timestamp.now()
 
-        // Ensure local E2EE keypair exists and encrypt when peer has published a public key.
-        val identity = KeyManager.getOrCreateIdentityKeyPair(
-            uid = userId,
-            vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
-            remoteVaultSupplier = { fetchRemoteKeyVault(userId) }
-        )
+        // Encrypt message payloads when local rotated keypair and peer public key are present.
+        val identity = KeyManager.getOrCreateIdentityKeyPair(uid = userId)
         val myPubKey = identity?.let { E2eeCrypto.encodePublicKey(it.public) } ?: ""
         val effectiveOtherId = otherUserId.ifBlank { userId }
         val peerPubKey = if (myPubKey.isNotBlank()) resolvePeerPublicKey(effectiveOtherId) else ""
@@ -549,9 +504,7 @@ class ChatRepository {
                 myUid = userId,
                 otherUid = effectiveOtherId,
                 peerPublicKeyB64 = peerPubKey,
-                expectedMyPublicKeyB64 = myPubKey,
-                vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
-                remoteVaultSupplier = { fetchRemoteKeyVault(userId) }
+                expectedMyPublicKeyB64 = myPubKey
             )
         } else {
             null
@@ -567,7 +520,7 @@ class ChatRepository {
         val wireText: String
         val wireImage: String?
         val wireLastText: String
-        if (useE2ee && sharedKey != null) {
+        if (sharedKey != null && myPubKey.isNotBlank() && peerPubKey.isNotBlank()) {
             val aad = E2eeCrypto.buildAad(targetChatId, effectiveMsgId, userId)
             wireText = if (text.isNotEmpty()) E2eeCrypto.encrypt(text, sharedKey, aad) else ""
             wireImage = imageUrl?.let { E2eeCrypto.encrypt(it, sharedKey, aad) }
@@ -841,27 +794,34 @@ class ChatRepository {
             )
         }
 
+        internal fun parseCallRecordFromFields(id: String, data: Map<String, Any?>): CallRecord? {
+            if (id.isBlank()) return null
+            val participants = (data["participants"] as? List<*>)
+                ?.mapNotNull { it as? String }
+                .orEmpty()
+            if (participants.isEmpty()) return null
+            return CallRecord(
+                id = id,
+                participants = participants,
+                callerId = data["callerId"] as? String ?: "",
+                calleeId = data["calleeId"] as? String ?: "",
+                type = data["type"] as? String ?: "voice",
+                status = data["status"] as? String ?: "initiated",
+                timestamp = parseFlexibleTimestamp(data["timestamp"]) ?: Timestamp.now()
+            )
+        }
+
         internal fun parseUserProfileFromFields(uid: String, data: Map<String, Any?>): UserProfile? {
             if (uid.isBlank()) return null
             val publicKey = data["publicKey"] as? String ?: ""
-            val legacyVault = data["keyVault"] as? String ?: ""
-            val rawVaults = (data["keyVaults"] as? Map<*, *>)?.entries
-                ?.mapNotNull { (k, v) ->
-                    val pubKey = k as? String
-                    val payload = v as? String
-                    if (!pubKey.isNullOrBlank() && !payload.isNullOrBlank()) pubKey to payload else null
-                }?.toMap().orEmpty()
-            val mergedVaults = rawVaults.toMutableMap()
-            if (publicKey.isNotBlank() && legacyVault.isNotBlank() && !mergedVaults.containsKey(publicKey)) {
-                mergedVaults[publicKey] = legacyVault
-            }
             return UserProfile(
                 uid = uid,
                 displayName = data["displayName"] as? String ?: "",
                 email = data["email"] as? String ?: "",
-                photoURL = data["photoURL"] as? String ?: "",
+                photoURL = (data["photoURL"] as? String)?.ifBlank { null }
+                    ?: (data["photoUrl"] as? String)?.ifBlank { null }
+                    ?: "",
                 publicKey = publicKey,
-                keyVaults = mergedVaults,
                 status = data["status"] as? String ?: "offline",
                 lastSeen = parseFlexibleTimestamp(data["lastSeen"]) ?: Timestamp.now(),
                 showOnlineStatus = data["showOnlineStatus"] as? Boolean ?: true,
@@ -1034,62 +994,91 @@ class ChatRepository {
         return pickPreferredChatId(remoteCandidates)
     }
 
+    private fun privateKeyBackupRef(uid: String) =
+        db.collection("users").document(uid).collection("private").document("keyBackup")
+
     suspend fun ensureUserDocument(user: FirebaseUser) = withContext(Dispatchers.IO + NonCancellable) {
         runCatching {
             val userRef = db.collection("users").document(user.uid)
+            val backupRef = privateKeyBackupRef(user.uid)
             val snapshot = userRef.get().await()
+            val backupSnap = runCatching { backupRef.get().await() }.getOrNull()
             val displayName = user.displayName ?: "User"
             val email = user.email ?: ""
             val now = Timestamp.now()
             val remotePub = snapshot.getString("publicKey") ?: ""
-            val remoteVault = snapshot.getString("keyVault") ?: ""
-            val remoteVaults = (snapshot.get("keyVaults") as? Map<*, *>)?.entries
-                ?.mapNotNull { (k, v) ->
-                    val pubKey = k as? String
-                    val payload = v as? String
-                    if (!pubKey.isNullOrBlank() && !payload.isNullOrBlank()) pubKey to payload else null
-                }?.toMap().orEmpty()
+            val privateBackup = backupSnap?.getString("recoveryKeyBackup") ?: ""
+            val legacyTopLevelBackup = snapshot.getString("recoveryKeyBackup") ?: ""
+            val existingV2Backup = privateBackup.takeIf { it.startsWith(E2eeCrypto.VAULT_V2_PREFIX) }
+                ?: legacyTopLevelBackup.takeIf { it.startsWith(E2eeCrypto.VAULT_V2_PREFIX) }.orEmpty()
 
-            val identityKeyPair = KeyManager.getOrCreateIdentityKeyPair(
-                uid = user.uid,
-                vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
-                remoteVaultSupplier = {
-                    KeyManager.RemoteKeyVault(
-                        publicKey = remotePub,
-                        keyVault = remoteVaults[remotePub] ?: remoteVault,
-                        keyVaults = remoteVaults
-                    )
-                }
-            )
-            val publicKeyB64 = identityKeyPair?.let { E2eeCrypto.encodePublicKey(it.public) } ?: ""
-            val wrappedVault = identityKeyPair?.let {
-                E2eeCrypto.wrapKeyPairForVault(it, user.uid, FirebaseConfig.GOOGLE_WEB_CLIENT_ID)
-            } ?: ""
-
+            val snapshotPhoto = snapshot.getString("photoURL")?.ifBlank { null }
+                ?: snapshot.getString("photoUrl")?.ifBlank { null }
+                ?: ""
+            val resolvedPhotoUrl = user.photoUrl?.toString()?.takeIf { it.isNotBlank() } ?: snapshotPhoto
             val userMap = mutableMapOf<String, Any>(
                 "displayName" to displayName,
                 "email" to email,
-                "photoURL" to (user.photoUrl?.toString() ?: ""),
+                "photoURL" to resolvedPhotoUrl,
                 "status" to "online",
                 "lastSeen" to now,
                 "uid" to FieldValue.delete(),
                 "displayNameLower" to FieldValue.delete(),
                 "emailLower" to FieldValue.delete(),
-                "keyVault" to FieldValue.delete()
+                "keyVault" to FieldValue.delete(),
+                "keyVaults" to FieldValue.delete(),
+                "recoveryKeyBackup" to FieldValue.delete()
             )
-            val mergedVaults = remoteVaults.toMutableMap()
-            if (remotePub.isNotBlank() && remoteVault.isNotBlank() && !mergedVaults.containsKey(remotePub)) {
-                mergedVaults[remotePub] = remoteVault
-            }
-            if (publicKeyB64.isNotBlank() && wrappedVault.isNotBlank()) {
-                userMap["publicKey"] = publicKeyB64
-                if (!mergedVaults.containsKey(publicKeyB64)) {
-                    mergedVaults[publicKeyB64] = wrappedVault
+
+            var effectivePub = remotePub
+            var backupPayloadToStore: String? = null
+
+            if (KeyManager.hasRotatedV2Identity(user.uid)) {
+                val localIdentity = KeyManager.getLocalIdentityKeyPair(user.uid)
+                val localPub = localIdentity?.let { E2eeCrypto.encodePublicKey(it.public) } ?: ""
+                val localRecoveryCode = KeyManager.getOrCreateLocalRecoveryCode(user.uid)
+                if (localIdentity != null && localPub.isNotBlank() && !localRecoveryCode.isNullOrBlank()) {
+                    if (remotePub != localPub || !privateBackup.startsWith(E2eeCrypto.VAULT_V2_PREFIX)) {
+                        userMap["publicKey"] = localPub
+                        backupPayloadToStore = E2eeCrypto.wrapKeyPairWithRecoveryCode(localIdentity, user.uid, localRecoveryCode)
+                    }
+                    effectivePub = localPub
                 }
-                if (mergedVaults != remoteVaults) {
-                    userMap["keyVaults"] = mergedVaults
+            } else if (KeyManager.hasLegacyLocalIdentity(user.uid) || existingV2Backup.isBlank()) {
+                // First v2 migration/rotation or brand-new account: rotate identity key and
+                // generate a high-entropy local recovery code; store wrapped backup ONLY in private subcollection.
+                val rotated = KeyManager.rotateIdentityKeyPair(user.uid)
+                if (rotated != null) {
+                    val wrapped = E2eeCrypto.wrapKeyPairWithRecoveryCode(rotated.keyPair, user.uid, rotated.recoveryCode)
+                    userMap["publicKey"] = rotated.publicKeyB64
+                    backupPayloadToStore = wrapped
+                    effectivePub = rotated.publicKeyB64
+                }
+            } else {
+                // Fresh install for a user who already has a v2 backup on the server:
+                // migrate legacy top-level v2 backup into private subcollection if needed,
+                // and wait for the user's recovery code instead of overwriting their backup.
+                if (!privateBackup.startsWith(E2eeCrypto.VAULT_V2_PREFIX) && existingV2Backup.isNotBlank()) {
+                    backupPayloadToStore = existingV2Backup
+                }
+                KeyManager.setNeedsRecoveryRestore(user.uid, true)
+            }
+
+            if (backupPayloadToStore != null && effectivePub.isNotBlank()) {
+                runCatching {
+                    backupRef.set(
+                        mapOf(
+                            "publicKey" to effectivePub,
+                            "recoveryKeyBackup" to backupPayloadToStore,
+                            "updatedAt" to now
+                        ),
+                        SetOptions.merge()
+                    ).await()
+                }.onFailure { e ->
+                    Log.w("ChatRepository", "Unable to sync private key backup; ensure latest firestore.rules are deployed", e)
                 }
             }
+
             if (!snapshot.exists()) {
                 userMap["createdAt"] = now
                 userMap["showOnlineStatus"] = true
@@ -1100,15 +1089,103 @@ class ChatRepository {
                 uid = user.uid,
                 displayName = displayName,
                 email = email,
-                photoURL = user.photoUrl?.toString() ?: "",
-                publicKey = publicKeyB64.ifBlank { cached?.publicKey ?: "" },
-                keyVaults = mergedVaults,
+                photoURL = resolvedPhotoUrl,
+                publicKey = effectivePub.ifBlank { cached?.publicKey ?: "" },
                 status = "online",
                 showOnlineStatus = cached?.showOnlineStatus ?: (snapshot.getBoolean("showOnlineStatus") ?: true),
                 lastSeen = now
             )
         }.onFailure { e ->
             Log.e("ChatRepository", "Error ensuring user document", e)
+        }
+    }
+
+    suspend fun getLocalRecoveryCode(): String? {
+        val uid = auth.currentUser?.uid ?: return null
+        return KeyManager.getLocalRecoveryCode(uid)
+    }
+
+    fun needsKeyRecoveryRestore(): Boolean {
+        val uid = auth.currentUser?.uid ?: return false
+        return KeyManager.needsRecoveryRestore(uid)
+    }
+
+    suspend fun rotateIdentityKeys(): Result<String> = withContext(Dispatchers.IO + NonCancellable) {
+        val user = auth.currentUser ?: return@withContext Result.failure(IllegalStateException("Not signed in"))
+        runCatching {
+            val rotated = KeyManager.rotateIdentityKeyPair(user.uid)
+                ?: throw IllegalStateException("Key rotation unavailable")
+            val wrapped = E2eeCrypto.wrapKeyPairWithRecoveryCode(rotated.keyPair, user.uid, rotated.recoveryCode)
+            val now = Timestamp.now()
+            privateKeyBackupRef(user.uid).set(
+                mapOf(
+                    "publicKey" to rotated.publicKeyB64,
+                    "recoveryKeyBackup" to wrapped,
+                    "updatedAt" to now
+                ),
+                SetOptions.merge()
+            ).await()
+            db.collection("users").document(user.uid).set(
+                mapOf(
+                    "publicKey" to rotated.publicKeyB64,
+                    "recoveryKeyBackup" to FieldValue.delete(),
+                    "keyVault" to FieldValue.delete(),
+                    "keyVaults" to FieldValue.delete()
+                ),
+                SetOptions.merge()
+            ).await()
+            decryptedTextCache.clear()
+            decryptedImageCache.clear()
+            decryptedReactionCache.clear()
+            profileCache[user.uid] = (profileCache[user.uid] ?: UserProfile(uid = user.uid)).copy(
+                publicKey = rotated.publicKeyB64
+            )
+            rotated.recoveryCode
+        }
+    }
+
+    suspend fun restoreIdentityWithRecoveryCode(recoveryCode: String): Result<Unit> = withContext(Dispatchers.IO + NonCancellable) {
+        val user = auth.currentUser ?: return@withContext Result.failure(IllegalStateException("Not signed in"))
+        runCatching {
+            val doc = db.collection("users").document(user.uid).get().await()
+            val profile = doc.toUserProfileSafe()
+                ?: throw IllegalStateException("User profile not found")
+            val backupSnap = runCatching { privateKeyBackupRef(user.uid).get().await() }.getOrNull()
+            val privateBackup = backupSnap?.getString("recoveryKeyBackup") ?: ""
+            val legacyTopLevelBackup = doc.getString("recoveryKeyBackup") ?: ""
+            val effectiveBackup = privateBackup.takeIf { it.startsWith(E2eeCrypto.VAULT_V2_PREFIX) }
+                ?: legacyTopLevelBackup.takeIf { it.startsWith(E2eeCrypto.VAULT_V2_PREFIX) }
+                ?: throw IllegalStateException("No recovery backup found on server")
+            val effectivePub = profile.publicKey.ifBlank { backupSnap?.getString("publicKey") ?: "" }
+            if (effectivePub.isBlank()) {
+                throw IllegalStateException("No public key found for recovery backup")
+            }
+            val restored = KeyManager.restoreIdentityFromRecoveryCode(
+                uid = user.uid,
+                remotePublicKeyB64 = effectivePub,
+                remoteVaultPayload = effectiveBackup,
+                recoveryCode = recoveryCode
+            )
+            if (!restored) {
+                throw IllegalArgumentException("Invalid recovery code")
+            }
+            if (!privateBackup.startsWith(E2eeCrypto.VAULT_V2_PREFIX) && legacyTopLevelBackup.startsWith(E2eeCrypto.VAULT_V2_PREFIX)) {
+                runCatching {
+                    privateKeyBackupRef(user.uid).set(
+                        mapOf(
+                            "publicKey" to effectivePub,
+                            "recoveryKeyBackup" to legacyTopLevelBackup,
+                            "updatedAt" to Timestamp.now()
+                        ),
+                        SetOptions.merge()
+                    ).await()
+                    db.collection("users").document(user.uid).update("recoveryKeyBackup", FieldValue.delete()).await()
+                }
+            }
+            decryptedTextCache.clear()
+            decryptedImageCache.clear()
+            decryptedReactionCache.clear()
+            profileCache[user.uid] = profile.copy(publicKey = effectivePub)
         }
     }
 
@@ -1219,9 +1296,7 @@ class ChatRepository {
                 myUid = userId,
                 otherUid = effectiveOtherId,
                 peerPublicKeyB64 = peerPubKey,
-                expectedMyPublicKeyB64 = expectedMyPub,
-                vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
-                remoteVaultSupplier = { fetchRemoteKeyVault(userId) }
+                expectedMyPublicKeyB64 = expectedMyPub
             )
         } else {
             null
@@ -1278,6 +1353,87 @@ class ChatRepository {
             ).await()
         }.onFailure { e ->
             Log.e("ChatRepository", "Error updating typing status", e)
+        }
+    }
+
+    fun observeCalls(): Flow<List<CallRecord>> = callbackFlow {
+        val userId = auth.currentUser?.uid ?: run {
+            trySend(emptyList())
+            close()
+            return@callbackFlow
+        }
+        val listener = db.collection("calls")
+            .whereArrayContains("participants", userId)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) {
+                    Log.e("ChatRepository", "Error observing calls", error)
+                    close(error)
+                    return@addSnapshotListener
+                }
+                val calls = snapshot?.documents
+                    ?.mapNotNull { doc ->
+                        val data = doc.data ?: return@mapNotNull null
+                        parseCallRecordFromFields(doc.id, data)
+                    }
+                    ?.sortedByDescending {
+                        it.timestamp.seconds * 1_000_000_000L + it.timestamp.nanoseconds
+                    }
+                    .orEmpty()
+                trySend(calls)
+            }
+        awaitClose { listener.remove() }
+    }
+
+    suspend fun recordCall(otherUserId: String, isVideoCall: Boolean) = withContext(Dispatchers.IO + NonCancellable) {
+        val userId = auth.currentUser?.uid ?: return@withContext
+        if (otherUserId.isBlank() || otherUserId == userId) return@withContext
+        runCatching {
+            val callRef = db.collection("calls").document()
+            callRef.set(
+                mapOf(
+                    "id" to callRef.id,
+                    "participants" to listOf(userId, otherUserId),
+                    "callerId" to userId,
+                    "calleeId" to otherUserId,
+                    "type" to if (isVideoCall) "video" else "voice",
+                    "status" to "initiated",
+                    "timestamp" to Timestamp.now()
+                )
+            ).await()
+        }.onFailure { e ->
+            Log.w("ChatRepository", "Unable to record call log", e)
+        }
+    }
+
+    suspend fun registerFcmToken(token: String) = withContext(Dispatchers.IO + NonCancellable) {
+        val userId = auth.currentUser?.uid ?: return@withContext
+        val cleaned = token.trim()
+        if (cleaned.isBlank()) return@withContext
+        runCatching {
+            db.collection("users").document(userId)
+                .collection("private").document("fcm")
+                .set(
+                    mapOf(
+                        "token" to cleaned,
+                        "platform" to "android",
+                        "updatedAt" to Timestamp.now()
+                    ),
+                    SetOptions.merge()
+                ).await()
+        }.onFailure { e ->
+            Log.w("ChatRepository", "Unable to register private FCM token", e)
+        }
+    }
+
+    suspend fun unregisterFcmToken() = withContext(Dispatchers.IO + NonCancellable) {
+        val userId = auth.currentUser?.uid ?: return@withContext
+        runCatching {
+            db.collection("users").document(userId)
+                .collection("private").document("fcm")
+                .delete()
+                .await()
+        }.onFailure { e ->
+            Log.w("ChatRepository", "Unable to clear private FCM token", e)
         }
     }
 }

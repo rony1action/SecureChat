@@ -34,6 +34,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
@@ -64,7 +65,12 @@ private sealed interface ChatListUiState {
 }
 
 @Composable
-fun ChatListScreen(onChatClick: (Chat) -> Unit, onSettingsClick: () -> Unit) {
+fun ChatListScreen(
+    onChatClick: (Chat) -> Unit,
+    onSettingsClick: () -> Unit = {},
+    showSettingsButton: Boolean = true,
+    bottomContentPadding: Dp = 0.dp
+) {
     val repository = remember { ChatRepository.instance }
     var currentUser by remember { mutableStateOf(FirebaseAuth.getInstance().currentUser) }
     var currentUserProfile by remember(currentUser?.uid) {
@@ -191,6 +197,7 @@ fun ChatListScreen(onChatClick: (Chat) -> Unit, onSettingsClick: () -> Unit) {
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
+        contentWindowInsets = if (bottomContentPadding > 0.dp) WindowInsets(0, 0, 0, 0) else ScaffoldDefaults.contentWindowInsets,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             Surface(
@@ -218,7 +225,7 @@ fun ChatListScreen(onChatClick: (Chat) -> Unit, onSettingsClick: () -> Unit) {
                                     modifier = Modifier.weight(1f)
                                 ) {
                                     UserAvatarWithPresence(
-                                        photoUrl = currentUserProfile?.photoURL ?: currentUser?.photoUrl?.toString(),
+                                        photoUrl = currentUserProfile?.photoURL?.ifBlank { null } ?: currentUser?.photoUrl?.toString(),
                                         email = currentUser?.email,
                                         displayName = profileName,
                                         isOnline = isOnline,
@@ -250,15 +257,17 @@ fun ChatListScreen(onChatClick: (Chat) -> Unit, onSettingsClick: () -> Unit) {
                                         )
                                     }
                                 }
-                                IconButton(
-                                    onClick = onSettingsClick,
-                                    modifier = Modifier.size(48.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Settings,
-                                        contentDescription = stringResource(R.string.cd_settings),
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                if (showSettingsButton) {
+                                    IconButton(
+                                        onClick = onSettingsClick,
+                                        modifier = Modifier.size(48.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Settings,
+                                            contentDescription = stringResource(R.string.cd_settings),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                 }
                             }
 
@@ -395,7 +404,7 @@ fun ChatListScreen(onChatClick: (Chat) -> Unit, onSettingsClick: () -> Unit) {
                                         .imePadding(),
                                     contentPadding = PaddingValues(
                                         top = innerPadding.calculateTopPadding() + 8.dp,
-                                        bottom = innerPadding.calculateBottomPadding() + 16.dp
+                                        bottom = innerPadding.calculateBottomPadding() + bottomContentPadding + 16.dp
                                     )
                                 ) {
                                     item(key = "search_header", contentType = "section_header") {
@@ -479,7 +488,7 @@ fun ChatListScreen(onChatClick: (Chat) -> Unit, onSettingsClick: () -> Unit) {
                                                 .consumeWindowInsets(innerPadding),
                                             contentPadding = PaddingValues(
                                                 top = innerPadding.calculateTopPadding() + 4.dp,
-                                                bottom = innerPadding.calculateBottomPadding() + 16.dp
+                                                bottom = innerPadding.calculateBottomPadding() + bottomContentPadding + 16.dp
                                             )
                                         ) {
                                             items(

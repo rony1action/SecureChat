@@ -130,69 +130,101 @@ class E2eeCryptoTest {
     }
 
     @Test
-    fun keyVaultWrapAndUnwrapRecoversIdentityAcrossDevicesAndDecryptsHistory() {
+    fun recoveryCodeHasHighEntropyAndNormalizesCleanly() {
+        val code1 = E2eeCrypto.generateRecoveryCode()
+        val code2 = E2eeCrypto.generateRecoveryCode()
+        assertNotEquals(code1, code2)
+        // 8 groups of 4 = 32 chars + 7 hyphens = 39 chars (160 bits of entropy)
+        assertEquals(39, code1.length)
+        assertEquals(8, code1.split('-').size)
+
+        val normalizedFromMessy = E2eeCrypto.normalizeRecoveryCode(
+            code1.lowercase().replace("-", " ").replace('0', 'o')
+        )
+        assertNotNull(normalizedFromMessy)
+        assertEquals(code1, E2eeCrypto.formatRecoveryCode(normalizedFromMessy!!))
+        assertNull(E2eeCrypto.normalizeRecoveryCode("SHORT-CODE"))
+    }
+
+    @Test
+    fun recoveryBackupWrapAndUnwrapRecoversIdentityAcrossDevices() {
         val aliceDevice1 = E2eeCrypto.generateIdentityKeyPair()
         val bob = E2eeCrypto.generateIdentityKeyPair()
         val alicePub = E2eeCrypto.encodePublicKey(aliceDevice1.public)
         val bobPub = E2eeCrypto.encodePublicKey(bob.public)
-        val vaultCtx = "test-client-context"
+        val recoveryCode = E2eeCrypto.generateRecoveryCode()
 
-        // Bob encrypts a message to Alice's Device 1 public key
+        // Bob encrypts a message to Alice's rotated public key
         val bobKey = E2eeCrypto.deriveConversationKey(bob.private, alicePub, "uid_bob", "uid_alice")!!
-        val aad = E2eeCrypto.buildAad("chat_ab", "msg_hist_1", "uid_bob")
-        val cipher = E2eeCrypto.encrypt("Historic message readable on Device 2", bobKey, aad)
+        val aad = E2eeCrypto.buildAad("chat_ab", "msg_post_rot_1", "uid_bob")
+        val cipher = E2eeCrypto.encrypt("Message readable after recovery restore", bobKey, aad)
 
-        // Alice logs into Device 2 and recovers her KeyPair from keyVault
-        val wrapped = E2eeCrypto.wrapKeyPairForVault(aliceDevice1, "uid_alice", vaultCtx)
-        assertTrue(wrapped.startsWith(E2eeCrypto.VAULT_PREFIX))
+        // Alice backs up her keypair wrapped solely by her high-entropy recovery code
+        val wrapped = E2eeCrypto.wrapKeyPairWithRecoveryCode(aliceDevice1, "uid_alice", recoveryCode)
+        assertTrue(wrapped.startsWith(E2eeCrypto.VAULT_V2_PREFIX))
+        assertFalse(wrapped.contains(recoveryCode))
 
-        val aliceDevice2 = E2eeCrypto.unwrapKeyPairFromVault(alicePub, wrapped, "uid_alice", vaultCtx)
+        val aliceDevice2 = E2eeCrypto.unwrapKeyPairWithRecoveryCode(
+            publicKeyB64 = alicePub,
+            vaultPayload = wrapped,
+            uid = "uid_alice",
+            recoveryCode = recoveryCode.lowercase().replace("-", "")
+        )
         assertNotNull(aliceDevice2)
         assertEquals(alicePub, E2eeCrypto.encodePublicKey(aliceDevice2!!.public))
 
         val device2Key = E2eeCrypto.deriveConversationKey(aliceDevice2.private, bobPub, "uid_alice", "uid_bob")!!
-        assertEquals("Historic message readable on Device 2", E2eeCrypto.decrypt(cipher, device2Key, aad))
+        assertEquals("Message readable after recovery restore", E2eeCrypto.decrypt(cipher, device2Key, aad))
     }
 
     @Test
-    fun vaultUnwrapRejectsWrongUid() {
+    fun recoveryBackupRejectsWrongCodeWrongUidTamperedPayloadAndLegacyVault() {
         val alice = E2eeCrypto.generateIdentityKeyPair()
         val alicePub = E2eeCrypto.encodePublicKey(alice.public)
-        val wrapped = E2eeCrypto.wrapKeyPairForVault(alice, "uid_alice", "test-client-context")
+        val recoveryCode = E2eeCrypto.generateRecoveryCode()
+        val wrongCode = E2eeCrypto.generateRecoveryCode()
+        val wrapped = E2eeCrypto.wrapKeyPairWithRecoveryCode(alice, "uid_alice", recoveryCode)
 
-        assertNull(E2eeCrypto.unwrapKeyPairFromVault(alicePub, wrapped, "uid_attacker", "test-client-context"))
+        assertNull(E2eeCrypto.unwrapKeyPairWithRecoveryCode(alicePub, wrapped, "uid_alice", wrongCode))
+        assertNull(E2eeCrypto.unwrapKeyPairWithRecoveryCode(alicePub, wrapped, "uid_attacker", recoveryCode))
+        assertNull(E2eeCrypto.unwrapKeyPairWithRecoveryCode(alicePub, "vlt:v1:ivpart:cipherpart", "uid_alice", recoveryCode))
+
+        val tampered = wrapped.dropLast(2) + if (wrapped.endsWith("AA")) "BB" else "AA"
+        assertNull(E2eeCrypto.unwrapKeyPairWithRecoveryCode(alicePub, tampered, "uid_alice", recoveryCode))
     }
 
     @Test
-    fun clearDataAndReloginRecoverVaultAndDecryptBothDirections() {
-        val aliceOriginal = E2eeCrypto.generateIdentityKeyPair()
-        val bobOriginal = E2eeCrypto.generateIdentityKeyPair()
-        val alicePub = E2eeCrypto.encodePublicKey(aliceOriginal.public)
-        val bobPub = E2eeCrypto.encodePublicKey(bobOriginal.public)
-        val vaultCtx = "test-client-context"
+    fun keyRotationRetiresOldKeyAndSeparatesPreAndPostRotationMessages() {
+        val aliceOldCompromised = E2eeCrypto.generateIdentityKeyPair()
+        val aliceRotated = E2eeCrypto.generateIdentityKeyPair()
+        val bob = E2eeCrypto.generateIdentityKeyPair()
+        val oldPub = E2eeCrypto.encodePublicKey(aliceOldCompromised.public)
+        val newPub = E2eeCrypto.encodePublicKey(aliceRotated.public)
+        val bobPub = E2eeCrypto.encodePublicKey(bob.public)
+        assertNotEquals(oldPub, newPub)
 
-        val aliceVault = E2eeCrypto.wrapKeyPairForVault(aliceOriginal, "uid_alice", vaultCtx)
-        val initialAliceKey = E2eeCrypto.deriveConversationKey(
-            aliceOriginal.private, bobPub, "uid_alice", "uid_bob"
-        )!!
-        val initialBobKey = E2eeCrypto.deriveConversationKey(
-            bobOriginal.private, alicePub, "uid_bob", "uid_alice"
-        )!!
+        val recoveryCode = E2eeCrypto.generateRecoveryCode()
+        val newBackup = E2eeCrypto.wrapKeyPairWithRecoveryCode(aliceRotated, "uid_alice", recoveryCode)
 
-        val sentAad = E2eeCrypto.buildAad("chat_ab", "msg_out_1", "uid_alice")
-        val recvAad = E2eeCrypto.buildAad("chat_ab", "msg_in_1", "uid_bob")
-        val sentCipher = E2eeCrypto.encrypt("My own old message", initialAliceKey, sentAad)
-        val recvCipher = E2eeCrypto.encrypt("Peer old message", initialBobKey, recvAad)
+        val bobOldKey = E2eeCrypto.deriveConversationKey(bob.private, oldPub, "uid_bob", "uid_alice")!!
+        val bobNewKey = E2eeCrypto.deriveConversationKey(bob.private, newPub, "uid_bob", "uid_alice")!!
 
-        // Simulate clearing app data / logging out on device and logging back in with zero local prefs:
-        // Only uid + Firestore publicKey + keyVault are available after login.
-        val aliceAfterRelogin = E2eeCrypto.unwrapKeyPairFromVault(alicePub, aliceVault, "uid_alice", vaultCtx)!!
-        val recoveredKey = E2eeCrypto.deriveConversationKey(
-            aliceAfterRelogin.private, bobPub, "uid_alice", "uid_bob"
-        )!!
+        val preRotationAad = E2eeCrypto.buildAad("chat_ab", "msg_old", "uid_bob")
+        val postRotationAad = E2eeCrypto.buildAad("chat_ab", "msg_new", "uid_bob")
+        val preRotationCipher = E2eeCrypto.encrypt("Old pre-rotation message", bobOldKey, preRotationAad)
+        val postRotationCipher = E2eeCrypto.encrypt("New post-rotation message", bobNewKey, postRotationAad)
 
-        assertEquals("My own old message", E2eeCrypto.decrypt(sentCipher, recoveredKey, sentAad))
-        assertEquals("Peer old message", E2eeCrypto.decrypt(recvCipher, recoveredKey, recvAad))
+        // Fresh device restores only the new rotated keypair with the recovery code:
+        val aliceDevice2 = E2eeCrypto.unwrapKeyPairWithRecoveryCode(newPub, newBackup, "uid_alice", recoveryCode)!!
+        val device2NewKey = E2eeCrypto.deriveConversationKey(aliceDevice2.private, bobPub, "uid_alice", "uid_bob")!!
+
+        // Post-rotation messages decrypt; pre-rotation messages encrypted under retired key cannot be decrypted.
+        assertEquals("New post-rotation message", E2eeCrypto.decrypt(postRotationCipher, device2NewKey, postRotationAad))
+        assertNull(E2eeCrypto.decrypt(preRotationCipher, device2NewKey, preRotationAad))
+
+        // Attacker holding compromised old key cannot decrypt post-rotation messages.
+        val oldDerivedKey = E2eeCrypto.deriveConversationKey(aliceOldCompromised.private, bobPub, "uid_alice", "uid_bob")!!
+        assertNull(E2eeCrypto.decrypt(postRotationCipher, oldDerivedKey, postRotationAad))
     }
 
     @Test

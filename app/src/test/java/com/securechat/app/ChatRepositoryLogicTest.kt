@@ -112,22 +112,46 @@ class ChatRepositoryLogicTest {
     }
 
     @Test
-    fun parseUserProfileFromFieldsMergesLegacyKeyVault() {
+    fun parseUserProfileFromFieldsIgnoresTopLevelBackupFields() {
         val profile = ChatRepository.parseUserProfileFromFields(
             uid = "uid_123",
             data = mapOf(
                 "uid" to "uid_123",
                 "displayName" to "Rony",
                 "email" to "rony@example.com",
+                "photoUrl" to "https://lh3.googleusercontent.com/a/test=s96-c",
                 "publicKey" to "pub_abc",
                 "keyVault" to "vlt:v1:legacy",
+                "keyVaults" to mapOf("pub_abc" to "vlt:v1:legacy"),
+                "recoveryKeyBackup" to "vlt:v2:salt:iv:cipher",
                 "status" to "online",
                 "showOnlineStatus" to false
             )
         )
         assertNotNull(profile)
         assertEquals("uid_123", profile!!.uid)
-        assertEquals("vlt:v1:legacy", profile.keyVaults["pub_abc"])
+        assertEquals("https://lh3.googleusercontent.com/a/test=s96-c", profile.photoURL)
+        assertEquals("pub_abc", profile.publicKey)
         assertEquals(false, profile.showOnlineStatus)
+    }
+
+    @Test
+    fun parseCallRecordFromFieldsParsesParticipantsTypeAndDirection() {
+        val call = ChatRepository.parseCallRecordFromFields(
+            id = "call_1",
+            data = mapOf(
+                "participants" to listOf("uid_alice", "uid_bob"),
+                "callerId" to "uid_alice",
+                "calleeId" to "uid_bob",
+                "type" to "video",
+                "status" to "initiated",
+                "timestamp" to 1_700_000_000_000L
+            )
+        )
+        assertNotNull(call)
+        assertEquals("call_1", call!!.id)
+        assertEquals(listOf("uid_alice", "uid_bob"), call.participants)
+        assertEquals("uid_alice", call.callerId)
+        assertEquals("video", call.type)
     }
 }

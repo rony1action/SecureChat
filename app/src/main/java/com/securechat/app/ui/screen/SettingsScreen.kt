@@ -13,8 +13,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DarkMode
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.LightMode
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SettingsSuggest
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
@@ -24,14 +27,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import android.content.ClipData
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.securechat.app.R
 import com.securechat.app.data.model.UserProfile
@@ -43,21 +51,45 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SettingsScreen(onBackClick: () -> Unit, onLogoutClick: () -> Unit) {
+fun SettingsScreen(
+    onBackClick: () -> Unit,
+    onLogoutClick: () -> Unit,
+    showBackButton: Boolean = true,
+    bottomContentPadding: Dp = 0.dp
+) {
     val repository = remember { ChatRepository.instance }
     val scope = rememberCoroutineScope()
     val currentUser = repository.getCurrentUser()
     var userProfile by remember(currentUser?.uid) {
         mutableStateOf(currentUser?.uid?.let { repository.getCachedUserProfile(it) })
     }
+    var recoveryCode by remember(currentUser?.uid) { mutableStateOf<String?>(null) }
+    var needsRecoveryRestore by remember(currentUser?.uid) {
+        mutableStateOf(repository.needsKeyRecoveryRestore())
+    }
+    var showRecoveryDialog by rememberSaveable { mutableStateOf(false) }
+    var showRotateConfirmDialog by rememberSaveable { mutableStateOf(false) }
+    var recoveryRestoreInput by rememberSaveable { mutableStateOf("") }
+    var recoveryError by remember { mutableStateOf<String?>(null) }
+    var isRecoveryBusy by remember { mutableStateOf(false) }
     var showLogoutDialog by rememberSaveable { mutableStateOf(false) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val clipboard = LocalClipboard.current
 
     val themeController = LocalThemeController.current
+    val copiedMsg = stringResource(R.string.recovery_copied_snackbar)
+    val rotatedMsg = stringResource(R.string.recovery_rotated_snackbar)
+    val restoredMsg = stringResource(R.string.recovery_restored_snackbar)
+    val invalidRecoveryMsg = stringResource(R.string.recovery_error_invalid)
 
     LaunchedEffect(currentUser?.uid) {
         currentUser?.uid?.let { uid ->
+            recoveryCode = repository.getLocalRecoveryCode()
+            needsRecoveryRestore = repository.needsKeyRecoveryRestore()
             repository.getUserProfile(uid).collect {
                 userProfile = it
+                recoveryCode = repository.getLocalRecoveryCode()
+                needsRecoveryRestore = repository.needsKeyRecoveryRestore()
             }
         }
     }
@@ -71,7 +103,7 @@ fun SettingsScreen(onBackClick: () -> Unit, onLogoutClick: () -> Unit) {
     SettingsScreenContent(
         displayName = displayName,
         email = email,
-        photoUrl = userProfile?.photoURL ?: currentUser?.photoUrl?.toString(),
+        photoUrl = userProfile?.photoURL?.ifBlank { null } ?: currentUser?.photoUrl?.toString(),
         showOnline = showOnline,
         themeSelection = themeController.selection,
         onThemeSelect = themeController.onSelect,
@@ -80,6 +112,63 @@ fun SettingsScreen(onBackClick: () -> Unit, onLogoutClick: () -> Unit) {
                 repository.updateShowOnlineStatus(show)
             }
         },
+        recoveryCode = recoveryCode,
+        needsRecoveryRestore = needsRecoveryRestore,
+        showRecoveryDialog = showRecoveryDialog,
+        onShowRecoveryDialogChange = { show ->
+            recoveryError = null
+            showRecoveryDialog = show
+        },
+        showRotateConfirmDialog = showRotateConfirmDialog,
+        onShowRotateConfirmDialogChange = { showRotateConfirmDialog = it },
+        recoveryRestoreInput = recoveryRestoreInput,
+        onRecoveryRestoreInputChange = {
+            recoveryRestoreInput = it
+            recoveryError = null
+        },
+        recoveryError = recoveryError,
+        isRecoveryBusy = isRecoveryBusy,
+        onCopyRecoveryCode = { code ->
+            scope.launch {
+                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("Recovery code", code)))
+                snackbarHostState.showSnackbar(copiedMsg)
+            }
+        },
+        onRestoreWithRecoveryCode = {
+            scope.launch {
+                isRecoveryBusy = true
+                val result = repository.restoreIdentityWithRecoveryCode(recoveryRestoreInput)
+                isRecoveryBusy = false
+                if (result.isSuccess) {
+                    recoveryCode = repository.getLocalRecoveryCode()
+                    needsRecoveryRestore = repository.needsKeyRecoveryRestore()
+                    recoveryRestoreInput = ""
+                    recoveryError = null
+                    showRecoveryDialog = false
+                    snackbarHostState.showSnackbar(restoredMsg)
+                } else {
+                    recoveryError = invalidRecoveryMsg
+                }
+            }
+        },
+        onRotateKeysConfirm = {
+            scope.launch {
+                isRecoveryBusy = true
+                val result = repository.rotateIdentityKeys()
+                isRecoveryBusy = false
+                showRotateConfirmDialog = false
+                result.onSuccess { newCode ->
+                    recoveryCode = newCode
+                    needsRecoveryRestore = false
+                    recoveryError = null
+                    showRecoveryDialog = true
+                    snackbarHostState.showSnackbar(rotatedMsg)
+                }
+            }
+        },
+        snackbarHostState = snackbarHostState,
+        showBackButton = showBackButton,
+        bottomContentPadding = bottomContentPadding,
         showLogoutDialog = showLogoutDialog,
         onShowLogoutDialogChange = { showLogoutDialog = it },
         onBackClick = onBackClick,
@@ -97,11 +186,189 @@ fun SettingsScreenContent(
     themeSelection: ThemeSelection,
     onThemeSelect: (ThemeSelection) -> Unit,
     onToggleOnlineStatus: (Boolean) -> Unit,
+    recoveryCode: String? = null,
+    needsRecoveryRestore: Boolean = false,
+    showRecoveryDialog: Boolean = false,
+    onShowRecoveryDialogChange: (Boolean) -> Unit = {},
+    showRotateConfirmDialog: Boolean = false,
+    onShowRotateConfirmDialogChange: (Boolean) -> Unit = {},
+    recoveryRestoreInput: String = "",
+    onRecoveryRestoreInputChange: (String) -> Unit = {},
+    recoveryError: String? = null,
+    isRecoveryBusy: Boolean = false,
+    onCopyRecoveryCode: (String) -> Unit = {},
+    onRestoreWithRecoveryCode: () -> Unit = {},
+    onRotateKeysConfirm: () -> Unit = {},
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
+    showBackButton: Boolean = true,
+    bottomContentPadding: Dp = 0.dp,
     showLogoutDialog: Boolean,
     onShowLogoutDialogChange: (Boolean) -> Unit,
     onBackClick: () -> Unit,
     onLogoutConfirm: () -> Unit
 ) {
+    if (showRecoveryDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!isRecoveryBusy) onShowRecoveryDialogChange(false) },
+            title = {
+                Text(
+                    text = stringResource(
+                        if (needsRecoveryRestore || recoveryCode.isNullOrBlank()) {
+                            R.string.recovery_dialog_restore_title
+                        } else {
+                            R.string.recovery_dialog_view_title
+                        }
+                    ),
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                if (needsRecoveryRestore || recoveryCode.isNullOrBlank()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(
+                            text = stringResource(R.string.recovery_dialog_restore_desc),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedTextField(
+                            value = recoveryRestoreInput,
+                            onValueChange = onRecoveryRestoreInputChange,
+                            enabled = !isRecoveryBusy,
+                            label = { Text(stringResource(R.string.recovery_input_label)) },
+                            placeholder = { Text(stringResource(R.string.recovery_input_placeholder)) },
+                            isError = recoveryError != null,
+                            supportingText = recoveryError?.let { err -> { Text(err) } },
+                            singleLine = false,
+                            maxLines = 2,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        TextButton(
+                            onClick = {
+                                onShowRecoveryDialogChange(false)
+                                onShowRotateConfirmDialogChange(true)
+                            },
+                            enabled = !isRecoveryBusy,
+                            modifier = Modifier.sizeIn(minHeight = 48.dp)
+                        ) {
+                            Text(stringResource(R.string.recovery_action_reset_new))
+                        }
+                    }
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(
+                            text = stringResource(R.string.recovery_dialog_view_desc),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        ) {
+                            Text(
+                                text = recoveryCode,
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp)
+                            )
+                        }
+                        TextButton(
+                            onClick = {
+                                onShowRecoveryDialogChange(false)
+                                onShowRotateConfirmDialogChange(true)
+                            },
+                            enabled = !isRecoveryBusy,
+                            modifier = Modifier.sizeIn(minHeight = 48.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(stringResource(R.string.recovery_action_rotate))
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { onShowRecoveryDialogChange(false) },
+                    enabled = !isRecoveryBusy,
+                    modifier = Modifier.sizeIn(minHeight = 48.dp)
+                ) {
+                    Text(stringResource(R.string.action_close))
+                }
+            },
+            confirmButton = {
+                if (needsRecoveryRestore || recoveryCode.isNullOrBlank()) {
+                    Button(
+                        onClick = onRestoreWithRecoveryCode,
+                        enabled = !isRecoveryBusy && recoveryRestoreInput.isNotBlank(),
+                        modifier = Modifier.sizeIn(minHeight = 48.dp)
+                    ) {
+                        Text(stringResource(R.string.recovery_action_restore))
+                    }
+                } else {
+                    Button(
+                        onClick = { onCopyRecoveryCode(recoveryCode) },
+                        modifier = Modifier.sizeIn(minHeight = 48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(stringResource(R.string.recovery_action_copy))
+                    }
+                }
+            }
+        )
+    }
+
+    if (showRotateConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { if (!isRecoveryBusy) onShowRotateConfirmDialogChange(false) },
+            title = {
+                Text(
+                    text = stringResource(R.string.recovery_rotate_confirm_title),
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(R.string.recovery_rotate_confirm_desc),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { onShowRotateConfirmDialogChange(false) },
+                    enabled = !isRecoveryBusy,
+                    modifier = Modifier.sizeIn(minHeight = 48.dp)
+                ) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = onRotateKeysConfirm,
+                    enabled = !isRecoveryBusy,
+                    modifier = Modifier.sizeIn(minHeight = 48.dp)
+                ) {
+                    Text(stringResource(R.string.recovery_rotate_action))
+                }
+            }
+        )
+    }
+
     if (showLogoutDialog) {
         AlertDialog(
             onDismissRequest = { onShowLogoutDialogChange(false) },
@@ -147,6 +414,7 @@ fun SettingsScreenContent(
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             Surface(color = MaterialTheme.colorScheme.surface) {
                 Column {
@@ -158,14 +426,16 @@ fun SettingsScreenContent(
                             )
                         },
                         navigationIcon = {
-                            IconButton(
-                                onClick = onBackClick,
-                                modifier = Modifier.size(48.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                    contentDescription = stringResource(R.string.action_back)
-                                )
+                            if (showBackButton) {
+                                IconButton(
+                                    onClick = onBackClick,
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                        contentDescription = stringResource(R.string.action_back)
+                                    )
+                                }
                             }
                         },
                         colors = TopAppBarDefaults.topAppBarColors(
@@ -194,7 +464,7 @@ fun SettingsScreenContent(
                         start = 16.dp,
                         end = 16.dp,
                         top = innerPadding.calculateTopPadding() + 24.dp,
-                        bottom = innerPadding.calculateBottomPadding() + 24.dp
+                        bottom = innerPadding.calculateBottomPadding() + bottomContentPadding + 24.dp
                     ),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -299,6 +569,57 @@ fun SettingsScreenContent(
                             checked = showOnline,
                             onCheckedChange = null
                         )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(24.dp))
+
+                SettingsSectionTitle(stringResource(R.string.settings_section_key_backup))
+                SettingsGroupCard {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .sizeIn(minHeight = 64.dp)
+                            .clickable(role = Role.Button) { onShowRecoveryDialogChange(true) }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SettingsRowIcon(
+                            icon = Icons.Outlined.Key,
+                            containerColor = if (needsRecoveryRestore) {
+                                MaterialTheme.colorScheme.errorContainer
+                            } else {
+                                MaterialTheme.colorScheme.primaryContainer
+                            },
+                            contentColor = if (needsRecoveryRestore) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            }
+                        )
+                        Spacer(modifier = Modifier.width(16.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.settings_recovery_code_title),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = stringResource(
+                                    if (needsRecoveryRestore) {
+                                        R.string.settings_recovery_code_subtitle_restore
+                                    } else {
+                                        R.string.settings_recovery_code_subtitle_ready
+                                    }
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (needsRecoveryRestore) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
                     }
                 }
 
