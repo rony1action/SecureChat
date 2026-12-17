@@ -23,6 +23,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.firebase.Timestamp
 import com.securechat.app.data.model.Message
+import com.securechat.app.data.model.MessageReaction
 import com.securechat.app.data.model.UserProfile
 import com.securechat.app.ui.screen.ChatWindowContent
 import com.securechat.app.ui.screen.SettingsScreenContent
@@ -250,13 +251,16 @@ class SecureChatUiTest {
         composeRule.onNodeWithContentDescription("End-to-end encrypted").assertDoesNotExist()
 
         composeRule.runOnUiThread { typingState.value = true }
-        composeRule.onNodeWithText("Typing…").assertIsDisplayed()
+        composeRule.onNodeWithText("Typing").assertIsDisplayed()
 
         composeRule.onNodeWithContentDescription("Send message").performClick()
         composeRule.onNodeWithContentDescription("End-to-end encrypted").assertDoesNotExist()
         composeRule.onNodeWithContentDescription("Message image").assertIsDisplayed().performClick()
         composeRule.onNodeWithContentDescription("Fullscreen message image").assertIsDisplayed()
+        // Message composer bar must be hidden while previewing an image
+        composeRule.onNodeWithContentDescription("Send message").assertDoesNotExist()
         composeRule.onNodeWithContentDescription("Close").performClick()
+        composeRule.onNodeWithContentDescription("Send message").assertIsDisplayed()
 
         tempFile.delete()
     }
@@ -376,5 +380,122 @@ class SecureChatUiTest {
         composeRule.onNodeWithText("carol@example.com").assertIsDisplayed()
         composeRule.onNodeWithText("Last seen 5 min ago", substring = true).assertDoesNotExist()
         composeRule.onNodeWithText("Online").assertDoesNotExist()
+    }
+
+    @Test
+    fun longPressOpensSixReactionsAndTogglesReactionOnMessageAndImage() {
+        val sampleImage = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+        composeRule.setContent {
+            SecureChatTheme(forcedSelection = ThemeSelection.LIGHT) {
+                var messages by remember {
+                    mutableStateOf(
+                        listOf(
+                            Message(
+                                id = "msg_react_1",
+                                text = "React to this message",
+                                senderId = "uid_bob",
+                                timestamp = Timestamp(Date()),
+                                status = "seen"
+                            ),
+                            Message(
+                                id = "msg_react_img",
+                                text = "",
+                                senderId = "uid_bob",
+                                timestamp = Timestamp(Date()),
+                                status = "seen",
+                                imageUrl = sampleImage
+                            )
+                        )
+                    )
+                }
+                var viewingImage by remember { mutableStateOf<String?>(null) }
+                val snackbarHostState = remember { SnackbarHostState() }
+
+                ChatWindowContent(
+                    chatId = "chat_reactions",
+                    otherUserId = "uid_bob",
+                    currentUserId = "uid_alice",
+                    otherUser = UserProfile(uid = "uid_bob", displayName = "Bob", status = "online"),
+                    isOtherTyping = false,
+                    messages = messages,
+                    pendingMessages = emptyList(),
+                    isLoadingMessages = false,
+                    messagesError = false,
+                    text = "",
+                    onTextChange = {},
+                    selectedImageModel = null,
+                    onRemoveImage = {},
+                    showEmojiPicker = false,
+                    onShowEmojiPickerChange = {},
+                    viewingImage = viewingImage,
+                    onViewingImageChange = { viewingImage = it },
+                    isSending = false,
+                    isCompressingImage = false,
+                    snackbarHostState = snackbarHostState,
+                    onBackClick = {},
+                    onRetryLoadMessages = {},
+                    onPickImageClick = {},
+                    onSendMessage = {},
+                    onRetryFailedMessage = {},
+                    onToggleReaction = { targetMsg, reaction ->
+                        messages = messages.map { m ->
+                            if (m.id != targetMsg.id) {
+                                m
+                            } else {
+                                val updated = m.reactions.toMutableMap()
+                                if (updated["uid_alice"] == reaction.key) {
+                                    updated.remove("uid_alice")
+                                } else {
+                                    updated["uid_alice"] = reaction.key
+                                }
+                                m.copy(reactions = updated)
+                            }
+                        }
+                    }
+                )
+            }
+        }
+
+        // Long-press text message -> opens all 6 reactions BELOW the message
+        val msgBounds = composeRule.onNodeWithText("React to this message")
+            .fetchSemanticsNode().boundsInRoot
+        composeRule.onNodeWithText("React to this message").performTouchInput { longClick() }
+        composeRule.onNodeWithContentDescription("React with Love").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("React with Wow").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("React with Like").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("React with Dislike").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("React with Angry").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("React with Sad").assertIsDisplayed()
+        val msgReactionBounds = composeRule.onNodeWithContentDescription("React with Love")
+            .fetchSemanticsNode().boundsInRoot
+        assertTrue(msgReactionBounds.top >= msgBounds.bottom - 4f)
+
+        composeRule.onNodeWithContentDescription("React with Love").performClick()
+        composeRule.onNodeWithContentDescription("Toggle Love reaction").assertIsDisplayed()
+
+        // Touching outside the open reaction bar immediately hides it
+        composeRule.onNodeWithText("React to this message").performTouchInput { longClick() }
+        composeRule.onNodeWithContentDescription("React with Wow").assertIsDisplayed()
+        composeRule.onNodeWithText("React to this message").performClick()
+        composeRule.onNodeWithContentDescription("React with Wow").assertDoesNotExist()
+
+        // Long-press image in chat -> opens reactions BELOW the image
+        val imgBounds = composeRule.onNodeWithContentDescription("Message image")
+            .fetchSemanticsNode().boundsInRoot
+        composeRule.onNodeWithContentDescription("Message image").performTouchInput { longClick() }
+        composeRule.onNodeWithContentDescription("React with Wow").assertIsDisplayed()
+        val imgReactionBounds = composeRule.onNodeWithContentDescription("React with Wow")
+            .fetchSemanticsNode().boundsInRoot
+        assertTrue(imgReactionBounds.top >= imgBounds.bottom - 4f)
+
+        composeRule.onNodeWithContentDescription("React with Wow").performClick()
+        composeRule.onNodeWithContentDescription("Toggle Wow reaction").assertIsDisplayed()
+
+        // Tap image to open fullscreen preview -> no message bar and no reactions shown
+        composeRule.onNodeWithContentDescription("Message image").performClick()
+        composeRule.onNodeWithContentDescription("Fullscreen message image").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Send message").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("React with Wow").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("Close").performClick()
     }
 }

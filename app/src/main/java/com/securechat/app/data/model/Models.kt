@@ -47,6 +47,20 @@ data class LastMessage(
     @get:Exclude val isDecryptionFailed: Boolean = false
 )
 
+enum class MessageReaction(val key: String, val emoji: String) {
+    LOVE("love", "❤️"),
+    WOW("wow", "😮"),
+    LIKE("like", "👍"),
+    DISLIKE("dislike", "👎"),
+    ANGRY("angry", "😠"),
+    SAD("sad", "😢");
+
+    companion object {
+        fun fromKey(key: String?): MessageReaction? =
+            entries.firstOrNull { it.key == key }
+    }
+}
+
 @IgnoreExtraProperties
 data class Message(
     val id: String = "",
@@ -57,6 +71,7 @@ data class Message(
     val imageUrl: String? = null,
     val senderPublicKey: String = "",
     val recipientPublicKey: String = "",
+    val reactions: Map<String, String> = emptyMap(),
     @get:Exclude val isDecryptionFailed: Boolean = false
 ) {
     @get:Exclude

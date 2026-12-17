@@ -92,7 +92,12 @@ class ChatRepositoryLogicTest {
                 "timestamp" to 1_700_000_000_000L,
                 "status" to "seen",
                 "encrypted" to true,
-                "encryptionVersion" to 1
+                "encryptionVersion" to 1,
+                "reactions" to mapOf(
+                    "uid_alice" to "love",
+                    "uid_bob" to "wow",
+                    "uid_bad" to "invalid_key"
+                )
             )
         )
         assertNotNull(msg)
@@ -100,6 +105,7 @@ class ChatRepositoryLogicTest {
         assertEquals("Hello from history", msg.text)
         assertEquals("uid_alice", msg.senderId)
         assertEquals("seen", msg.status)
+        assertEquals(mapOf("uid_alice" to "love", "uid_bob" to "wow"), msg.reactions)
     }
 
     @Test

@@ -2,11 +2,15 @@ package com.securechat.app.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -46,6 +50,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -95,6 +100,16 @@ fun MessageComposer(
         animationSpec = tween(160),
         label = "send_btn_fg"
     )
+    val sendButtonScale by animateFloatAsState(
+        targetValue = if (canSend) 1f else 0.92f,
+        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+        label = "send_btn_scale"
+    )
+    val pillColor = if (colors.isDark) {
+        MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f)
+    } else {
+        MaterialTheme.colorScheme.surfaceContainer
+    }
 
     Column(modifier = modifier.fillMaxWidth()) {
         AnimatedVisibility(
@@ -164,74 +179,98 @@ fun MessageComposer(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.Bottom
                 ) {
-                    IconButton(
-                        onClick = onToggleEmojiPicker,
-                        modifier = Modifier.size(48.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (showEmojiPicker) Icons.Default.Keyboard else Icons.Outlined.SentimentSatisfiedAlt,
-                            contentDescription = stringResource(
-                                if (showEmojiPicker) R.string.cd_show_keyboard else R.string.cd_toggle_emoji
-                            ),
-                            tint = if (showEmojiPicker) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
+                    Surface(
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(24.dp),
+                        color = pillColor,
+                        border = BorderStroke(
+                            0.5.dp,
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
                         )
-                    }
-
-                    val placeholderText = stringResource(R.string.composer_placeholder)
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .padding(horizontal = 4.dp, vertical = 12.dp),
-                        contentAlignment = Alignment.CenterStart
                     ) {
-                        BasicTextField(
-                            value = text,
-                            onValueChange = onTextChange,
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .semantics { contentDescription = placeholderText },
-                            maxLines = 5,
-                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                            textStyle = MaterialTheme.typography.bodyLarge.copy(
-                                color = MaterialTheme.colorScheme.onSurface
-                            ),
-                            decorationBox = { innerTextField ->
-                                if (text.isEmpty()) {
-                                    Text(
-                                        text = placeholderText,
-                                        style = MaterialTheme.typography.bodyLarge,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                innerTextField()
+                                .padding(horizontal = 2.dp),
+                            verticalAlignment = Alignment.Bottom
+                        ) {
+                            IconButton(
+                                onClick = onToggleEmojiPicker,
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (showEmojiPicker) Icons.Default.Keyboard else Icons.Outlined.SentimentSatisfiedAlt,
+                                    contentDescription = stringResource(
+                                        if (showEmojiPicker) R.string.cd_show_keyboard else R.string.cd_toggle_emoji
+                                    ),
+                                    tint = if (showEmojiPicker) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
                             }
-                        )
+
+                            val placeholderText = stringResource(R.string.composer_placeholder)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .padding(horizontal = 4.dp, vertical = 12.dp),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                BasicTextField(
+                                    value = text,
+                                    onValueChange = onTextChange,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .semantics { contentDescription = placeholderText },
+                                    maxLines = 5,
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    ),
+                                    decorationBox = { innerTextField ->
+                                        if (text.isEmpty()) {
+                                            Text(
+                                                text = placeholderText,
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        innerTextField()
+                                    }
+                                )
+                            }
+
+                            IconButton(
+                                onClick = onPickImageClick,
+                                enabled = !isCompressingImage && !isSending,
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Image,
+                                    contentDescription = stringResource(R.string.cd_attach_image),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
 
-                    IconButton(
-                        onClick = onPickImageClick,
-                        enabled = !isCompressingImage && !isSending,
-                        modifier = Modifier.size(48.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Image,
-                            contentDescription = stringResource(R.string.cd_attach_image),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Spacer(modifier = Modifier.width(6.dp))
 
                     FilledIconButton(
                         onClick = onSendClick,
                         enabled = canSend,
-                        modifier = Modifier.size(48.dp),
+                        modifier = Modifier
+                            .size(48.dp)
+                            .graphicsLayer {
+                                scaleX = sendButtonScale
+                                scaleY = sendButtonScale
+                            },
                         shape = CircleShape,
                         colors = IconButtonDefaults.filledIconButtonColors(
                             containerColor = sendContainerColor,

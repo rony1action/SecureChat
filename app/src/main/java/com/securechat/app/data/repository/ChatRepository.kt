@@ -771,6 +771,14 @@ class ChatRepository {
 
         internal fun parseMessageFromFields(id: String, data: Map<String, Any?>): Message? {
             if (id.isBlank()) return null
+            val parsedReactions = (data["reactions"] as? Map<*, *>)?.entries
+                ?.mapNotNull { (k, v) ->
+                    val reactorUid = k as? String
+                    val reactionKey = v as? String
+                    if (!reactorUid.isNullOrBlank() && MessageReaction.fromKey(reactionKey) != null) {
+                        reactorUid to reactionKey!!
+                    } else null
+                }?.toMap().orEmpty()
             return Message(
                 id = id,
                 text = data["text"] as? String ?: "",
@@ -779,7 +787,8 @@ class ChatRepository {
                 status = data["status"] as? String ?: "sent",
                 imageUrl = data["imageUrl"] as? String,
                 senderPublicKey = data["senderPublicKey"] as? String ?: "",
-                recipientPublicKey = data["recipientPublicKey"] as? String ?: ""
+                recipientPublicKey = data["recipientPublicKey"] as? String ?: "",
+                reactions = parsedReactions
             )
         }
 
@@ -1118,6 +1127,35 @@ class ChatRepository {
                 trySend(status?.isTyping ?: false)
             }
         awaitClose { listener.remove() }
+    }
+
+    suspend fun toggleMessageReaction(
+        chatId: String,
+        messageId: String,
+        reactionKey: String
+    ) = withContext(Dispatchers.IO + NonCancellable) {
+        if (chatId.isBlank() || chatId == NEW_CHAT_ID || messageId.isBlank()) return@withContext
+        val userId = auth.currentUser?.uid ?: return@withContext
+        if (MessageReaction.fromKey(reactionKey) == null) return@withContext
+
+        val msgRef = db.collection("chats").document(chatId)
+            .collection("messages").document(messageId)
+        val existingReaction = runCatching {
+            val snap = msgRef.get().await()
+            val map = snap.get("reactions") as? Map<*, *>
+            map?.get(userId) as? String
+        }.getOrNull()
+
+        val nextValue: Any = if (existingReaction == reactionKey) {
+            FieldValue.delete()
+        } else {
+            reactionKey
+        }
+        runCatching {
+            msgRef.update("reactions.$userId", nextValue).await()
+        }.onFailure { e ->
+            Log.e("ChatRepository", "Error updating message reaction", e)
+        }
     }
 
     suspend fun setTypingStatus(chatId: String, isTyping: Boolean) {

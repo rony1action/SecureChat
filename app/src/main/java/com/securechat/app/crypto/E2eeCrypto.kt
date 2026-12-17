@@ -82,6 +82,9 @@ object E2eeCrypto {
     fun buildAad(chatId: String, messageId: String, senderId: String): ByteArray =
         "$chatId|$messageId|$senderId".toByteArray(StandardCharsets.UTF_8)
 
+    fun buildReactionAad(chatId: String, messageId: String, reactorUid: String): ByteArray =
+        "react|$chatId|$messageId|$reactorUid".toByteArray(StandardCharsets.UTF_8)
+
     fun isCiphertext(value: String?): Boolean =
         value != null && value.startsWith(E2EE_PREFIX)
 
