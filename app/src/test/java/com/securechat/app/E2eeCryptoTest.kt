@@ -194,4 +194,44 @@ class E2eeCryptoTest {
         assertEquals("My own old message", E2eeCrypto.decrypt(sentCipher, recoveredKey, sentAad))
         assertEquals("Peer old message", E2eeCrypto.decrypt(recvCipher, recoveredKey, recvAad))
     }
+
+    @Test
+    fun encryptsAndDecryptsEmojisAndReactionsWithStrictAad() {
+        val alice = E2eeCrypto.generateIdentityKeyPair()
+        val bob = E2eeCrypto.generateIdentityKeyPair()
+        val aliceKey = E2eeCrypto.deriveConversationKey(
+            alice.private,
+            E2eeCrypto.encodePublicKey(bob.public),
+            "uid_alice",
+            "uid_bob"
+        )!!
+        val bobKey = E2eeCrypto.deriveConversationKey(
+            bob.private,
+            E2eeCrypto.encodePublicKey(alice.public),
+            "uid_bob",
+            "uid_alice"
+        )!!
+
+        // Single emojis / Unicode sequences are encrypted end-to-end
+        val msgAad = E2eeCrypto.buildAad("chat_ab", "msg_emoji_1", "uid_alice")
+        val emojiPlain = "😢"
+        val emojiCipher = E2eeCrypto.encrypt(emojiPlain, aliceKey, msgAad)
+        assertTrue(E2eeCrypto.isCiphertext(emojiCipher))
+        assertFalse(emojiCipher.contains(emojiPlain))
+        assertEquals(emojiPlain, E2eeCrypto.decrypt(emojiCipher, bobKey, msgAad))
+
+        // Reactions use distinct reaction AAD domain and hide reaction keys in ciphertext
+        val bobReactAad = E2eeCrypto.buildReactionAad("chat_ab", "msg_emoji_1", "uid_bob")
+        val reactCipher = E2eeCrypto.encrypt("sad", bobKey, bobReactAad)
+        assertTrue(E2eeCrypto.isCiphertext(reactCipher))
+        assertFalse(reactCipher.contains("sad"))
+        assertEquals("sad", E2eeCrypto.decrypt(reactCipher, aliceKey, bobReactAad))
+
+        // Cross-message and cross-user AAD tampering must fail
+        val wrongUserAad = E2eeCrypto.buildReactionAad("chat_ab", "msg_emoji_1", "uid_alice")
+        val wrongMsgAad = E2eeCrypto.buildReactionAad("chat_ab", "msg_other", "uid_bob")
+        assertNull(E2eeCrypto.decrypt(reactCipher, aliceKey, wrongUserAad))
+        assertNull(E2eeCrypto.decrypt(reactCipher, aliceKey, wrongMsgAad))
+        assertNull(E2eeCrypto.decrypt(reactCipher, aliceKey, msgAad))
+    }
 }

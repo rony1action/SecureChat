@@ -385,7 +385,12 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
                     repository.toggleMessageReaction(
                         chatId = activeChatId,
                         messageId = message.id,
-                        reactionKey = reaction.key
+                        reactionKey = reaction.key,
+                        otherUserIdHint = otherUserId,
+                        currentDecryptedReactionKey = message.reactions[currentUserId],
+                        senderIdHint = message.senderId,
+                        senderPublicKeyHint = message.senderPublicKey,
+                        recipientPublicKeyHint = message.recipientPublicKey
                     )
                 }
             }

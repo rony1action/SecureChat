@@ -95,7 +95,7 @@ class ChatRepositoryLogicTest {
                 "encryptionVersion" to 1,
                 "reactions" to mapOf(
                     "uid_alice" to "love",
-                    "uid_bob" to "wow",
+                    "uid_bob" to "e2ee:v1:iv_part:cipher_part",
                     "uid_bad" to "invalid_key"
                 )
             )
@@ -105,7 +105,10 @@ class ChatRepositoryLogicTest {
         assertEquals("Hello from history", msg.text)
         assertEquals("uid_alice", msg.senderId)
         assertEquals("seen", msg.status)
-        assertEquals(mapOf("uid_alice" to "love", "uid_bob" to "wow"), msg.reactions)
+        assertEquals(
+            mapOf("uid_alice" to "love", "uid_bob" to "e2ee:v1:iv_part:cipher_part"),
+            msg.reactions
+        )
     }
 
     @Test

@@ -72,6 +72,7 @@ class ChatRepository {
         directoryUsersCache = null
         decryptedTextCache.clear()
         decryptedImageCache.clear()
+        decryptedReactionCache.clear()
         KeyManager.clearMemoryKeys()
     }
 
@@ -299,7 +300,8 @@ class ChatRepository {
     ): Message {
         val textIsCipher = E2eeCrypto.isCiphertext(message.text)
         val imageIsCipher = E2eeCrypto.isCiphertext(message.imageUrl)
-        if (!textIsCipher && !imageIsCipher) {
+        val reactionsHaveCipher = message.reactions.values.any { E2eeCrypto.isCiphertext(it) }
+        if (!textIsCipher && !imageIsCipher && !reactionsHaveCipher) {
             return message
         }
 
@@ -393,9 +395,52 @@ class ChatRepository {
             rawImage
         }
 
+        val plainReactions = if (!reactionsHaveCipher) {
+            message.reactions
+        } else {
+            var activeKey: javax.crypto.SecretKey? = null
+            message.reactions.mapNotNull { (reactorUid, rawVal) ->
+                if (!E2eeCrypto.isCiphertext(rawVal)) {
+                    if (MessageReaction.fromKey(rawVal) != null) reactorUid to rawVal else null
+                } else {
+                    val rxCacheKey = "$myUid|rx|${message.id}|$reactorUid|${rawVal.hashCode()}"
+                    val cached = decryptedReactionCache[rxCacheKey]
+                    if (cached != null) {
+                        reactorUid to cached
+                    } else {
+                        val rxAad = E2eeCrypto.buildReactionAad(chatId, message.id, reactorUid)
+                        var dec = secretKey?.let { E2eeCrypto.decrypt(rawVal, it, rxAad) }
+                        if (dec == null) {
+                            if (activeKey == null) {
+                                val currentPeerPub = resolvePeerPublicKey(effectiveOtherUid, forceRefresh = true)
+                                if (currentPeerPub.isNotBlank()) {
+                                    activeKey = KeyManager.getOrDeriveConversationKey(
+                                        myUid = myUid,
+                                        otherUid = effectiveOtherUid,
+                                        peerPublicKeyB64 = currentPeerPub,
+                                        expectedMyPublicKeyB64 = "",
+                                        vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
+                                        remoteVaultSupplier = { fetchRemoteKeyVault(myUid, forceRefresh = true) }
+                                    )
+                                }
+                            }
+                            dec = activeKey?.let { E2eeCrypto.decrypt(rawVal, it, rxAad) }
+                        }
+                        if (dec != null && MessageReaction.fromKey(dec) != null) {
+                            decryptedReactionCache[rxCacheKey] = dec
+                            reactorUid to dec
+                        } else {
+                            null
+                        }
+                    }
+                }
+            }.toMap()
+        }
+
         return message.copy(
             text = plainText,
             imageUrl = plainImage,
+            reactions = plainReactions,
             isDecryptionFailed = failed
         )
     }
@@ -716,6 +761,7 @@ class ChatRepository {
         private var directoryUsersCache: List<UserProfile>? = null
         private val decryptedTextCache = ConcurrentHashMap<String, String>()
         private val decryptedImageCache = ConcurrentHashMap<String, String>()
+        private val decryptedReactionCache = ConcurrentHashMap<String, String>()
 
         private val TOKEN_SPLIT_REGEX = Regex("[^\\p{L}\\p{N}]+")
         private val NON_ALNUM_REGEX = Regex("[^\\p{L}\\p{N}]")
@@ -774,9 +820,12 @@ class ChatRepository {
             val parsedReactions = (data["reactions"] as? Map<*, *>)?.entries
                 ?.mapNotNull { (k, v) ->
                     val reactorUid = k as? String
-                    val reactionKey = v as? String
-                    if (!reactorUid.isNullOrBlank() && MessageReaction.fromKey(reactionKey) != null) {
-                        reactorUid to reactionKey!!
+                    val reactionVal = v as? String
+                    if (!reactorUid.isNullOrBlank() &&
+                        !reactionVal.isNullOrBlank() &&
+                        (MessageReaction.fromKey(reactionVal) != null || E2eeCrypto.isCiphertext(reactionVal))
+                    ) {
+                        reactorUid to reactionVal
                     } else null
                 }?.toMap().orEmpty()
             return Message(
@@ -1132,25 +1181,84 @@ class ChatRepository {
     suspend fun toggleMessageReaction(
         chatId: String,
         messageId: String,
-        reactionKey: String
+        reactionKey: String,
+        otherUserIdHint: String = "",
+        currentDecryptedReactionKey: String? = null,
+        senderIdHint: String = "",
+        senderPublicKeyHint: String = "",
+        recipientPublicKeyHint: String = ""
     ) = withContext(Dispatchers.IO + NonCancellable) {
         if (chatId.isBlank() || chatId == NEW_CHAT_ID || messageId.isBlank()) return@withContext
         val userId = auth.currentUser?.uid ?: return@withContext
         if (MessageReaction.fromKey(reactionKey) == null) return@withContext
 
+        val effectiveOtherId = otherUserIdHint.ifBlank {
+            chatsCache[userId]?.find { it.id == chatId }?.participants?.find { it != userId }
+                ?: runCatching {
+                    val chatDoc = db.collection("chats").document(chatId).get().await()
+                    (chatDoc.get("participants") as? List<*>)
+                        ?.mapNotNull { it as? String }
+                        ?.find { it != userId }
+                }.getOrNull()
+                ?: userId
+        }
+
+        val expectedMyPub = if (senderIdHint == userId) {
+            senderPublicKeyHint
+        } else {
+            recipientPublicKeyHint
+        }
+        val peerPubKey = if (senderIdHint == userId) {
+            recipientPublicKeyHint.ifBlank { resolvePeerPublicKey(effectiveOtherId) }
+        } else {
+            senderPublicKeyHint.ifBlank { resolvePeerPublicKey(effectiveOtherId) }
+        }
+
+        val sharedKey = if (peerPubKey.isNotBlank()) {
+            KeyManager.getOrDeriveConversationKey(
+                myUid = userId,
+                otherUid = effectiveOtherId,
+                peerPublicKeyB64 = peerPubKey,
+                expectedMyPublicKeyB64 = expectedMyPub,
+                vaultContext = FirebaseConfig.GOOGLE_WEB_CLIENT_ID,
+                remoteVaultSupplier = { fetchRemoteKeyVault(userId) }
+            )
+        } else {
+            null
+        }
+
         val msgRef = db.collection("chats").document(chatId)
             .collection("messages").document(messageId)
-        val existingReaction = runCatching {
-            val snap = msgRef.get().await()
-            val map = snap.get("reactions") as? Map<*, *>
-            map?.get(userId) as? String
-        }.getOrNull()
+        val rxAad = E2eeCrypto.buildReactionAad(chatId, messageId, userId)
 
-        val nextValue: Any = if (existingReaction == reactionKey) {
+        val alreadySameReaction = if (currentDecryptedReactionKey != null) {
+            currentDecryptedReactionKey == reactionKey
+        } else {
+            val rawExisting = runCatching {
+                val snap = msgRef.get().await()
+                val map = snap.get("reactions") as? Map<*, *>
+                map?.get(userId) as? String
+            }.getOrNull()
+            val decodedExisting = when {
+                rawExisting.isNullOrBlank() -> null
+                E2eeCrypto.isCiphertext(rawExisting) -> sharedKey?.let {
+                    E2eeCrypto.decrypt(rawExisting, it, rxAad)
+                }
+                else -> rawExisting
+            }
+            decodedExisting == reactionKey
+        }
+
+        val nextValue: Any = if (alreadySameReaction) {
             FieldValue.delete()
+        } else if (sharedKey != null) {
+            val encryptedReaction = E2eeCrypto.encrypt(reactionKey, sharedKey, rxAad)
+            decryptedReactionCache["$userId|rx|$messageId|$userId|${encryptedReaction.hashCode()}"] = reactionKey
+            encryptedReaction
         } else {
             reactionKey
         }
+
         runCatching {
             msgRef.update("reactions.$userId", nextValue).await()
         }.onFailure { e ->
