@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
@@ -62,6 +63,8 @@ object CallService {
         val callId: String = "",
         val peerId: String = "",
         val peerName: String = "",
+        val peerPhotoUrl: String? = null,
+        val peerEmail: String = "",
         val isVideoCall: Boolean = false,
         val isOutgoing: Boolean = true,
         val phase: CallPhase = CallPhase.DIALING,
@@ -78,7 +81,7 @@ object CallService {
     private const val KEY_TURN_URL = "turn_url"
     private const val KEY_TURN_USER = "turn_user"
     private const val KEY_TURN_PASS = "turn_pass"
-    private const val INCOMING_RING_WINDOW_MS = 60_000L
+    private const val INCOMING_RING_WINDOW_MS = 45_000L
     private const val OUTGOING_RING_TIMEOUT_MS = 45_000L
     private const val ICE_CONNECTING_HINT_MS = 15_000L
 
@@ -86,7 +89,8 @@ object CallService {
         "stun:stun.l.google.com:19302",
         "stun:stun1.l.google.com:19302",
         "stun:stun2.l.google.com:19302",
-        "stun:stun3.l.google.com:19302"
+        "stun:stun3.l.google.com:19302",
+        "stun:stun.cloudflare.com:3478"
     )
 
     private val scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
@@ -130,8 +134,11 @@ object CallService {
 
     fun buildIceServerUrls(turnConfig: IceRelayConfig = IceRelayConfig()): List<String> = buildList {
         addAll(defaultStunServers)
-        val turn = turnConfig.turnUrl.trim()
-        if (turn.isNotBlank()) add(turn)
+        turnConfig.turnUrl
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .forEach { add(it) }
     }
 
     fun shouldSurfaceIncomingCall(
@@ -195,10 +202,15 @@ object CallService {
             pendingRemoteIce.clear()
         }
 
+        val cachedPeer = repository.getCachedUserProfile(targetUserId)
+        val resolvedName = targetUserName.ifBlank { cachedPeer?.displayName.orEmpty() }.ifBlank { targetUserId }
+
         activeCallFlow.value = ActiveCallState(
             callId = "",
             peerId = targetUserId,
-            peerName = targetUserName.ifBlank { targetUserId },
+            peerName = resolvedName,
+            peerPhotoUrl = cachedPeer?.photoURL?.ifBlank { null },
+            peerEmail = cachedPeer?.email.orEmpty(),
             isVideoCall = isVideoCall,
             isOutgoing = true,
             phase = CallPhase.DIALING,
@@ -208,6 +220,22 @@ object CallService {
             isFrontCamera = true
         )
         CallForegroundService.syncCallState(appCtx)
+
+        if (cachedPeer == null || cachedPeer.photoURL.isBlank()) {
+            scope.launch {
+                val remotePeer = runCatching {
+                    repository.getUserProfile(targetUserId).firstOrNull()
+                }.getOrNull() ?: return@launch
+                val current = activeCallFlow.value ?: return@launch
+                if (current.peerId == targetUserId) {
+                    activeCallFlow.value = current.copy(
+                        peerName = remotePeer.displayName.ifBlank { current.peerName },
+                        peerPhotoUrl = remotePeer.photoURL.ifBlank { null } ?: current.peerPhotoUrl,
+                        peerEmail = remotePeer.email.ifBlank { current.peerEmail }
+                    )
+                }
+            }
+        }
 
         val pc = createConfiguredPeerConnection(appCtx, isCaller = true, isVideoCall = isVideoCall)
         if (pc == null) {
@@ -273,7 +301,12 @@ object CallService {
         }, constraints)
     }
 
-    fun onIncomingCallRecord(record: CallRecord, peerName: String) {
+    fun onIncomingCallRecord(
+        record: CallRecord,
+        peerName: String,
+        peerPhotoUrl: String? = null,
+        peerEmail: String = ""
+    ) {
         val currentUid = ChatRepository.instance.getCurrentUser()?.uid ?: return
         val currentCallId = activeCallFlow.value?.callId
         if (!shouldSurfaceIncomingCall(record, currentUid, System.currentTimeMillis(), currentCallId)) {
@@ -284,6 +317,8 @@ object CallService {
             callId = record.id,
             peerId = record.callerId,
             peerName = peerName.ifBlank { record.callerId },
+            peerPhotoUrl = peerPhotoUrl?.ifBlank { null },
+            peerEmail = peerEmail,
             isVideoCall = record.type == "video",
             isOutgoing = false,
             phase = CallPhase.RINGING_INCOMING,
@@ -294,6 +329,7 @@ object CallService {
         )
         appContext?.let { CallForegroundService.syncCallState(it) }
         observeCallSignaling(record.id, expectAnswer = false, expectCallerCandidates = false, observeCandidatesNow = false)
+        startIncomingRingTimeout(record.id)
     }
 
     fun acceptIncomingCall(context: Context, onError: (String) -> Unit = {}) {
@@ -473,6 +509,19 @@ object CallService {
         signalingJobs.add(job)
     }
 
+    private fun startIncomingRingTimeout(callId: String) {
+        val job = scope.launch {
+            delay(INCOMING_RING_WINDOW_MS)
+            val current = activeCallFlow.value
+            if (current != null && current.callId == callId && current.phase == CallPhase.RINGING_INCOMING) {
+                seenFinalizedCallIds.add(callId)
+                cleanupResources()
+                activeCallFlow.value = null
+            }
+        }
+        signalingJobs.add(job)
+    }
+
     private fun observeCallSignaling(
         callId: String,
         expectAnswer: Boolean,
@@ -485,7 +534,8 @@ object CallService {
         val callJob = scope.launch {
             repository.observeCall(callId).collectLatest { record ->
                 if (record == null) return@collectLatest
-                if (record.status in setOf("declined", "ended", "missed")) {
+                val isStillRingingOnCallee = activeCallFlow.value?.phase == CallPhase.RINGING_INCOMING && record.status != "ringing"
+                if (record.status in setOf("declined", "ended", "missed") || isStillRingingOnCallee) {
                     seenFinalizedCallIds.add(callId)
                     cleanupResources()
                     activeCallFlow.value = null
@@ -638,18 +688,25 @@ object CallService {
             defaultStunServers.forEach { stun ->
                 add(PeerConnection.IceServer.builder(stun).createIceServer())
             }
-            if (relay.turnUrl.isNotBlank()) {
-                val builder = PeerConnection.IceServer.builder(relay.turnUrl)
-                if (relay.turnUsername.isNotBlank()) builder.setUsername(relay.turnUsername)
-                if (relay.turnPassword.isNotBlank()) builder.setPassword(relay.turnPassword)
-                add(builder.createIceServer())
-            }
+            relay.turnUrl
+                .split(',')
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .forEach { turnUrl ->
+                    val builder = PeerConnection.IceServer.builder(turnUrl)
+                    if (relay.turnUsername.isNotBlank()) builder.setUsername(relay.turnUsername)
+                    if (relay.turnPassword.isNotBlank()) builder.setPassword(relay.turnPassword)
+                    add(builder.createIceServer())
+                }
         }
 
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
+            rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
             tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
+            iceCandidatePoolSize = 2
         }
 
         val pc = factory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {

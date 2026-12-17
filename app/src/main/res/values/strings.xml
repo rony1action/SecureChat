@@ -88,6 +88,7 @@
     <string name="label_message_copied">Message copied</string>
     <string name="label_scroll_unread_new">New messages</string>
     <string name="cd_scroll_to_bottom">Jump to latest messages</string>
+    <string name="action_load_older_messages">Load older messages</string>
     <string name="label_call_unavailable">Calling is not configured yet.</string>
     <string name="error_call_failed">Could not start call. Please try again.</string>
     <string name="error_call_permission">Camera and microphone permissions are required to place a call.</string>
@@ -109,6 +110,7 @@
     <string name="emoji_tab_love">Love</string>
     <string name="emoji_tab_happy">Happy</string>
     <string name="emoji_tab_feelings">Moods</string>
+    <string name="emoji_noto_attribution">Animated emoji by Google Noto Emoji (CC BY 4.0)</string>
 
     <!-- Settings -->
     <string name="settings_title">Settings</string>
@@ -167,6 +169,7 @@
     <string name="logout_confirm_title">Log out of SecureChat?</string>
     <string name="logout_confirm_message">You can sign back in anytime with your Google account.</string>
     <string name="logout_confirm_action">Log out</string>
+    <string name="settings_emoji_attribution">Animated emoji by Google Noto Emoji (CC BY 4.0)</string>
 
     <!-- Navigation Tabs -->
     <string name="tab_chats">Chats</string>
@@ -209,6 +212,8 @@
     <string name="notification_incoming_video_call">Incoming video call</string>
     <string name="notification_ongoing_voice_call">Ongoing voice call · Tap to return</string>
     <string name="notification_ongoing_video_call">Ongoing video call · Tap to return</string>
-    <string name="notification_background_monitoring">Connected for incoming calls and messages</string>
+    <string name="notification_background_monitoring">Active in background</string>
+    <string name="notification_action_reply">Reply</string>
+    <string name="notification_reply_hint">Reply…</string>
     <string name="notification_public_body">New activity</string>
 </resources>

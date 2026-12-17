@@ -1,5 +1,7 @@
 package com.securechat.app.ui.components
 
+import android.animation.ValueAnimator
+import android.provider.Settings
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
@@ -49,13 +51,20 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.airbnb.lottie.compose.LottieAnimation
+import com.airbnb.lottie.compose.LottieCompositionSpec
+import com.airbnb.lottie.compose.LottieConstants
+import com.airbnb.lottie.compose.rememberLottieComposition
 import com.securechat.app.R
 import com.securechat.app.data.model.MessageReaction
 import com.securechat.app.ui.theme.SecureChatTheme
@@ -98,6 +107,43 @@ internal fun isSingleEmojiText(raw: String): Boolean {
         i += Character.charCount(cp)
     }
     return false
+}
+
+internal fun notoEmojiCodepointHex(emoji: String): String {
+    val clean = emoji.trim()
+    if (clean.isEmpty()) return ""
+    val codepoints = mutableListOf<String>()
+    var i = 0
+    while (i < clean.length) {
+        val cp = clean.codePointAt(i)
+        if (cp != 0xFE0F) {
+            codepoints.add(cp.toString(16).lowercase())
+        }
+        i += Character.charCount(cp)
+    }
+    return codepoints.joinToString("_")
+}
+
+internal fun notoEmojiLottieUrl(emoji: String): String? {
+    val hex = notoEmojiCodepointHex(emoji)
+    if (hex.isBlank()) return null
+    return "https://fonts.gstatic.com/s/e/notoemoji/latest/$hex/lottie.json"
+}
+
+@Composable
+fun rememberPrefersReducedMotion(): Boolean {
+    val context = LocalContext.current
+    return remember(context) {
+        val animatorsOff = !ValueAnimator.areAnimatorsEnabled()
+        val scale = runCatching {
+            Settings.Global.getFloat(
+                context.contentResolver,
+                Settings.Global.ANIMATOR_DURATION_SCALE,
+                1f
+            )
+        }.getOrDefault(1f)
+        animatorsOff || scale == 0f
+    }
 }
 
 private fun isEmojiCodePoint(cp: Int): Boolean =
@@ -499,30 +545,45 @@ fun AnimatedFeelingEmoji(
     intensity: Float = 1f,
     popInKey: Any? = null,
     playBurst: Boolean = false,
-    showParticleEffects: Boolean = fontSize.value >= 20f
+    showParticleEffects: Boolean = fontSize.value >= 20f,
+    enableNotoLottie: Boolean = fontSize.value >= 36f
 ) {
+    val reducedMotion = rememberPrefersReducedMotion()
     val feeling = remember(emoji) { emojiFeelingFor(emoji) }
-    val phaseRad = if (externalPhaseRad != null) {
-        externalPhaseRad
+    val notoUrl = remember(emoji, enableNotoLottie) {
+        if (enableNotoLottie) notoEmojiLottieUrl(emoji) else null
+    }
+    val notoComposition = if (notoUrl != null && !reducedMotion) {
+        rememberLottieComposition(LottieCompositionSpec.Url(notoUrl)).value
     } else {
-        val transition = rememberInfiniteTransition(label = "feeling_emoji_transition")
-        val phase by transition.animateFloat(
-            initialValue = 0f,
-            targetValue = (2.0 * PI).toFloat(),
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 2400, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart
-            ),
-            label = "feeling_emoji_phase"
-        )
-        phase
+        null
     }
 
-    val entryScale = remember(popInKey) { Animatable(if (popInKey != null) 0.45f else 1f) }
-    val burstProgress = remember(popInKey) { Animatable(0f) }
+    val phaseRad = when {
+        reducedMotion -> 0f
+        externalPhaseRad != null -> externalPhaseRad
+        else -> {
+            val transition = rememberInfiniteTransition(label = "feeling_emoji_transition")
+            val phase by transition.animateFloat(
+                initialValue = 0f,
+                targetValue = (2.0 * PI).toFloat(),
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 2400, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "feeling_emoji_phase"
+            )
+            phase
+        }
+    }
 
-    LaunchedEffect(popInKey) {
-        if (popInKey != null) {
+    val entryScale = remember(popInKey, reducedMotion) {
+        Animatable(if (popInKey != null && !reducedMotion) 0.45f else 1f)
+    }
+    val burstProgress = remember(popInKey, reducedMotion) { Animatable(if (reducedMotion) 1f else 0f) }
+
+    LaunchedEffect(popInKey, reducedMotion) {
+        if (popInKey != null && !reducedMotion) {
             launch {
                 entryScale.animateTo(
                     targetValue = 1f,
@@ -542,18 +603,22 @@ fun AnimatedFeelingEmoji(
         }
     }
 
-    val idle = computeTelegramIdleMotion(
-        feeling = feeling,
-        phaseRad = phaseRad,
-        intensity = if (playBurst) intensity * 0.45f else intensity
-    )
-    val burst = if (playBurst && burstProgress.value < 1f) {
+    val idle = if (reducedMotion) {
+        MotionTransform()
+    } else {
+        computeTelegramIdleMotion(
+            feeling = feeling,
+            phaseRad = phaseRad,
+            intensity = if (playBurst) intensity * 0.45f else intensity
+        )
+    }
+    val burst = if (!reducedMotion && playBurst && burstProgress.value < 1f) {
         computeTelegramBurstMotion(feeling, burstProgress.value)
     } else {
         MotionTransform()
     }
     val cycleProgress = ((phaseRad / (2.0 * PI)).toFloat() % 1f + 1f) % 1f
-    val burstFactor = if (playBurst && burstProgress.value < 1f) {
+    val burstFactor = if (!reducedMotion && playBurst && burstProgress.value < 1f) {
         sin((burstProgress.value * PI).toDouble()).toFloat()
     } else {
         0f
@@ -564,7 +629,7 @@ fun AnimatedFeelingEmoji(
         modifier = modifier.size(containerSize),
         contentAlignment = Alignment.Center
     ) {
-        if (showParticleEffects) {
+        if (showParticleEffects && !reducedMotion && notoComposition == null) {
             Canvas(modifier = Modifier.matchParentSize()) {
                 drawFeelingParticles(
                     feeling = feeling,
@@ -574,18 +639,35 @@ fun AnimatedFeelingEmoji(
                 )
             }
         }
-        Text(
-            text = emoji,
-            fontSize = fontSize,
-            modifier = Modifier.graphicsLayer {
-                val totalScale = entryScale.value * idle.scale * burst.scale
-                scaleX = totalScale
-                scaleY = totalScale
-                rotationZ = idle.rotationDeg + burst.rotationDeg
-                translationX = idle.txPx + burst.txPx
-                translationY = idle.tyPx + burst.tyPx
-            }
-        )
+        if (notoComposition != null && !reducedMotion) {
+            LottieAnimation(
+                composition = notoComposition,
+                iterations = LottieConstants.IterateForever,
+                modifier = Modifier
+                    .matchParentSize()
+                    .semantics {
+                        text = AnnotatedString(emoji)
+                        contentDescription = emoji
+                    }
+                    .graphicsLayer {
+                        scaleX = entryScale.value
+                        scaleY = entryScale.value
+                    }
+            )
+        } else {
+            Text(
+                text = emoji,
+                fontSize = fontSize,
+                modifier = Modifier.graphicsLayer {
+                    val totalScale = entryScale.value * idle.scale * burst.scale
+                    scaleX = totalScale
+                    scaleY = totalScale
+                    rotationZ = idle.rotationDeg + burst.rotationDeg
+                    translationX = idle.txPx + burst.txPx
+                    translationY = idle.tyPx + burst.tyPx
+                }
+            )
+        }
     }
 }
 
@@ -607,16 +689,22 @@ fun ReactionPickerBar(
     modifier: Modifier = Modifier
 ) {
     val colors = SecureChatTheme.colors
-    val transition = rememberInfiniteTransition(label = "telegram_reaction_bar")
-    val phase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "telegram_reaction_phase"
-    )
+    val reducedMotion = rememberPrefersReducedMotion()
+    val phase = if (reducedMotion) {
+        0f
+    } else {
+        val transition = rememberInfiniteTransition(label = "telegram_reaction_bar")
+        val animated by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2200, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "telegram_reaction_phase"
+        )
+        animated
+    }
 
     Surface(
         modifier = modifier.onGloballyPositioned { coords ->
@@ -639,16 +727,18 @@ fun ReactionPickerBar(
         ) {
             MessageReaction.entries.forEachIndexed { idx, reaction ->
                 val isSelected = selectedReactionKey == reaction.key
-                val waveScale = remember { Animatable(0.3f) }
-                LaunchedEffect(Unit) {
-                    delay(idx * 28L)
-                    waveScale.animateTo(
-                        targetValue = 1f,
-                        animationSpec = spring(
-                            dampingRatio = Spring.DampingRatioMediumBouncy,
-                            stiffness = Spring.StiffnessMediumLow
+                val waveScale = remember(reducedMotion) { Animatable(if (reducedMotion) 1f else 0.3f) }
+                LaunchedEffect(Unit, reducedMotion) {
+                    if (!reducedMotion) {
+                        delay(idx * 28L)
+                        waveScale.animateTo(
+                            targetValue = 1f,
+                            animationSpec = spring(
+                                dampingRatio = Spring.DampingRatioMediumBouncy,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
                         )
-                    )
+                    }
                 }
 
                 val bgColor by animateColorAsState(
@@ -670,7 +760,7 @@ fun ReactionPickerBar(
 
                 Box(
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .background(bgColor)
                         .clickable { onSelectReaction(reaction) }

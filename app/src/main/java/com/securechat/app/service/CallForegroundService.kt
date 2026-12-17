@@ -22,6 +22,8 @@ import android.os.VibratorManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
+import androidx.core.app.RemoteInput
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.securechat.app.MainActivity
@@ -139,15 +141,16 @@ class CallForegroundService : Service() {
                     CallService.shouldSurfaceIncomingCall(record, currentUid, now, activeId)
                 }
                 if (newest != null) {
-                    val cachedName = repository.getCachedUserProfile(newest.callerId)?.displayName
-                    val resolvedName = if (!cachedName.isNullOrBlank()) {
-                        cachedName
-                    } else {
-                        runCatching {
-                            repository.getUserProfile(newest.callerId).firstOrNull()?.displayName
-                        }.getOrNull().orEmpty()
-                    }
-                    CallService.onIncomingCallRecord(newest, resolvedName)
+                    val cachedProfile = repository.getCachedUserProfile(newest.callerId)
+                    val resolvedProfile = cachedProfile ?: runCatching {
+                        repository.getUserProfile(newest.callerId).firstOrNull()
+                    }.getOrNull()
+                    CallService.onIncomingCallRecord(
+                        record = newest,
+                        peerName = resolvedProfile?.displayName.orEmpty(),
+                        peerPhotoUrl = resolvedProfile?.photoURL?.ifBlank { null },
+                        peerEmail = resolvedProfile?.email.orEmpty()
+                    )
                 }
             }
         }
@@ -179,18 +182,27 @@ class CallForegroundService : Service() {
                     val isSameOpenChat = isAppInForeground && activeChatId == chat.id
                     if (lastMsg.senderId != currentUid && unread > 0L && !isAppInForeground && !isSameOpenChat) {
                         val otherUid = chat.participants.firstOrNull { it != currentUid }.orEmpty()
-                        val senderName = if (otherUid.isNotBlank()) {
-                            repository.getCachedUserProfile(otherUid)?.displayName
+                        val peerProfile = if (otherUid.isNotBlank()) {
+                            repository.getCachedUserProfile(otherUid)
                                 ?: runCatching {
-                                    repository.getUserProfile(otherUid).firstOrNull()?.displayName
-                                }.getOrNull().orEmpty()
+                                    repository.getUserProfile(otherUid).firstOrNull()
+                                }.getOrNull()
                         } else {
-                            ""
+                            null
+                        }
+                        val senderName = peerProfile?.displayName.orEmpty()
+                            .ifBlank { getString(R.string.app_name) }
+                        val previewText = when {
+                            lastMsg.isDecryptionFailed -> getString(R.string.notification_new_message)
+                            lastMsg.text.isNotBlank() -> lastMsg.text
+                            else -> getString(R.string.notification_new_message)
                         }
                         postBackgroundMessageNotification(
                             chatId = chat.id,
                             otherUserId = otherUid,
-                            senderName = senderName.ifBlank { getString(R.string.app_name) }
+                            senderName = senderName,
+                            messageText = previewText,
+                            timestampMillis = lastMsg.timestamp.toDate().time
                         )
                     }
                 }
@@ -365,7 +377,9 @@ class CallForegroundService : Service() {
     private fun postBackgroundMessageNotification(
         chatId: String,
         otherUserId: String,
-        senderName: String
+        senderName: String,
+        messageText: String,
+        timestampMillis: Long
     ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -384,6 +398,37 @@ class CallForegroundService : Service() {
             tapIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+
+        val remoteInput = RemoteInput.Builder(NotificationReplyReceiver.KEY_TEXT_REPLY)
+            .setLabel(getString(R.string.notification_reply_hint))
+            .build()
+        val replyIntent = Intent(this, NotificationReplyReceiver::class.java).apply {
+            putExtra(SecureChatMessagingService.EXTRA_CHAT_ID, chatId)
+            putExtra(SecureChatMessagingService.EXTRA_OTHER_USER_ID, otherUserId)
+        }
+        val replyPendingIntent = PendingIntent.getBroadcast(
+            this,
+            chatId.hashCode() + 17,
+            replyIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        )
+        val replyAction = NotificationCompat.Action.Builder(
+            0,
+            getString(R.string.notification_action_reply),
+            replyPendingIntent
+        ).addRemoteInput(remoteInput)
+            .setAllowGeneratedReplies(true)
+            .build()
+
+        val mePerson = Person.Builder()
+            .setName(getString(R.string.reply_sender_you))
+            .build()
+        val senderPerson = Person.Builder()
+            .setName(senderName)
+            .build()
+        val messagingStyle = NotificationCompat.MessagingStyle(mePerson)
+            .addMessage(messageText, timestampMillis, senderPerson)
+
         val publicVersion = NotificationCompat.Builder(this, SecureChatMessagingService.CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(getString(R.string.app_name))
@@ -392,7 +437,9 @@ class CallForegroundService : Service() {
         val notification = NotificationCompat.Builder(this, SecureChatMessagingService.CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(senderName)
-            .setContentText(getString(R.string.notification_new_message))
+            .setContentText(messageText)
+            .setStyle(messagingStyle)
+            .addAction(replyAction)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)

@@ -8,6 +8,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.outlined.BrokenImage
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Image
@@ -132,6 +134,8 @@ fun MessageBubble(
     val myReactionKey = message.reactions[currentUserId]
     val canReact = !isDeleted && !isDecryptionError && deliveryState != MessageDeliveryState.FAILED && onSelectReaction != null
     val canReply = !isDeleted && !isDecryptionError && deliveryState != MessageDeliveryState.FAILED && onReplySwipe != null
+    val reducedMotion = rememberPrefersReducedMotion()
+    var doubleTapHeartTrigger by remember(message.id) { mutableIntStateOf(0) }
 
     val replyThresholdPx = remember(density) { with(density) { 56.dp.toPx() } }
     val maxSwipePx = remember(density) { with(density) { 84.dp.toPx() } }
@@ -178,6 +182,14 @@ fun MessageBubble(
         if (canReact && onLongPress != null) {
             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             onLongPress()
+        }
+    }
+
+    val triggerDoubleTapHeart: () -> Unit = {
+        if (canReact && onSelectReaction != null) {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            doubleTapHeartTrigger++
+            onSelectReaction(MessageReaction.LOVE)
         }
     }
 
@@ -328,6 +340,7 @@ fun MessageBubble(
             Column(
                 horizontalAlignment = if (isMe) Alignment.End else Alignment.Start
             ) {
+                Box(contentAlignment = Alignment.Center) {
                 if (isSingleEmojiOnly) {
                     var burstReplayCount by remember(message.id) { mutableIntStateOf(0) }
                     Column(
@@ -336,6 +349,7 @@ fun MessageBubble(
                             .clip(RoundedCornerShape(18.dp))
                             .combinedClickable(
                                 onClick = { burstReplayCount++ },
+                                onDoubleClick = if (canReact) triggerDoubleTapHeart else null,
                                 onLongClick = if (canReact && onLongPress != null) triggerLongPress else null
                             )
                             .padding(horizontal = 6.dp, vertical = 2.dp)
@@ -405,7 +419,14 @@ fun MessageBubble(
                                     canReact && onLongPress != null -> {
                                         base.combinedClickable(
                                             onClick = {},
+                                            onDoubleClick = triggerDoubleTapHeart,
                                             onLongClick = triggerLongPress
+                                        )
+                                    }
+                                    canReact -> {
+                                        base.combinedClickable(
+                                            onClick = {},
+                                            onDoubleClick = triggerDoubleTapHeart
                                         )
                                     }
                                     else -> base
@@ -425,6 +446,7 @@ fun MessageBubble(
                                         .clip(RoundedCornerShape(14.dp))
                                         .combinedClickable(
                                             onClick = { onImageClick(imageUrl) },
+                                            onDoubleClick = if (canReact) triggerDoubleTapHeart else null,
                                             onLongClick = if (canReact && onLongPress != null) triggerLongPress else null
                                         ),
                                     contentScale = ContentScale.Crop,
@@ -515,6 +537,7 @@ fun MessageBubble(
                                             .clip(RoundedCornerShape(12.dp))
                                             .combinedClickable(
                                                 onClick = { onImageClick(imageUrl) },
+                                                onDoubleClick = if (canReact) triggerDoubleTapHeart else null,
                                                 onLongClick = if (canReact && onLongPress != null) triggerLongPress else null
                                             ),
                                         contentScale = ContentScale.Crop,
@@ -582,6 +605,13 @@ fun MessageBubble(
                             }
                         }
                     }
+                }
+                if (doubleTapHeartTrigger > 0) {
+                    DoubleTapHeartOverlay(
+                        triggerCount = doubleTapHeartTrigger,
+                        reducedMotion = reducedMotion
+                    )
+                }
                 }
 
                 if (message.reactions.isNotEmpty() && onSelectReaction != null) {
@@ -745,5 +775,49 @@ private fun ReplyQuoteBlock(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun DoubleTapHeartOverlay(
+    triggerCount: Int,
+    reducedMotion: Boolean
+) {
+    val scale = remember(triggerCount) { Animatable(if (reducedMotion) 1f else 0.3f) }
+    val alpha = remember(triggerCount) { Animatable(if (reducedMotion) 0.9f else 1f) }
+
+    androidx.compose.runtime.LaunchedEffect(triggerCount, reducedMotion) {
+        if (reducedMotion) {
+            kotlinx.coroutines.delay(450L)
+            alpha.snapTo(0f)
+        } else {
+            launch {
+                scale.animateTo(
+                    targetValue = 1.25f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMedium
+                    )
+                )
+                scale.animateTo(0.85f, tween(220))
+            }
+            kotlinx.coroutines.delay(320L)
+            alpha.animateTo(0f, tween(260))
+        }
+    }
+
+    if (alpha.value > 0.01f) {
+        Icon(
+            imageVector = Icons.Filled.Favorite,
+            contentDescription = null,
+            tint = Color(0xFFE11D48),
+            modifier = Modifier
+                .size(44.dp)
+                .graphicsLayer {
+                    scaleX = scale.value
+                    scaleY = scale.value
+                    this.alpha = alpha.value
+                }
+        )
     }
 }

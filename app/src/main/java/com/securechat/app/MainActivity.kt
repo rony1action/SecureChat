@@ -41,6 +41,7 @@ import com.securechat.app.ui.screen.ChatWindowScreen
 import com.securechat.app.ui.screen.HomeScreen
 import com.securechat.app.ui.screen.LoginScreen
 import com.securechat.app.ui.theme.SecureChatTheme
+import com.securechat.app.update.UpdatePrompt
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
@@ -121,6 +122,7 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             SecureChatTheme {
+                UpdatePrompt()
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background

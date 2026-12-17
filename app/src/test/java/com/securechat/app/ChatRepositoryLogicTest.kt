@@ -3,7 +3,10 @@ package com.securechat.app
 import com.google.firebase.Timestamp
 import com.securechat.app.data.model.Chat
 import com.securechat.app.data.model.LastMessage
+import com.securechat.app.data.model.Message
 import com.securechat.app.data.repository.ChatRepository
+import com.securechat.app.ui.components.notoEmojiCodepointHex
+import com.securechat.app.ui.components.notoEmojiLottieUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -177,5 +180,32 @@ class ChatRepositoryLogicTest {
         assertEquals("e2ee:v1:iv_part:reply_cipher", msg.replyToText)
         assertEquals(true, msg.replyToHasImage)
         assertEquals(true, msg.isEncrypted)
+    }
+
+    @Test
+    fun notoEmojiCodepointHexStripsVariationSelectorAndBuildsLottieUrl() {
+        assertEquals("2764", notoEmojiCodepointHex("❤️"))
+        assertEquals("1f600", notoEmojiCodepointHex("😀"))
+        assertEquals(
+            "https://fonts.gstatic.com/s/e/notoemoji/latest/1f600/lottie.json",
+            notoEmojiLottieUrl("😀")
+        )
+        assertNull(notoEmojiLottieUrl("   "))
+    }
+
+    @Test
+    fun mergePaginatedMessagesDeduplicatesAndPrefersLatestState() {
+        val m1Old = Message(id = "m1", text = "hi", senderId = "u1", timestamp = Timestamp(Date(1_000L)), status = "sent")
+        val m2Old = Message(id = "m2", text = "there", senderId = "u2", timestamp = Timestamp(Date(2_000L)), status = "sent")
+        val m2Fresh = m2Old.copy(status = "seen", reactions = mapOf("u1" to "love"))
+        val m3New = Message(id = "m3", text = "latest", senderId = "u1", timestamp = Timestamp(Date(3_000L)), status = "sent")
+
+        val merged = ChatRepository.mergePaginatedMessages(
+            older = listOf(m1Old, m2Old),
+            latest = listOf(m2Fresh, m3New)
+        )
+        assertEquals(listOf("m1", "m2", "m3"), merged.map { it.id })
+        assertEquals("seen", merged[1].status)
+        assertEquals(mapOf("u1" to "love"), merged[1].reactions)
     }
 }

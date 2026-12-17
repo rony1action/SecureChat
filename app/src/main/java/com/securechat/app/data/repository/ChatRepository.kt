@@ -533,7 +533,11 @@ class ChatRepository {
         (value as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    fun getMessages(chatId: String, otherUserIdHint: String = ""): Flow<List<Message>> = keyRevisionFlow.flatMapLatest {
+    fun getMessages(
+        chatId: String,
+        otherUserIdHint: String = "",
+        pageSize: Int = DEFAULT_MESSAGE_PAGE_SIZE
+    ): Flow<List<Message>> = keyRevisionFlow.flatMapLatest {
         callbackFlow {
             if (chatId.isBlank() || chatId == NEW_CHAT_ID) {
                 trySend(emptyList())
@@ -543,6 +547,7 @@ class ChatRepository {
             var decryptJob: Job? = null
             val listener = db.collection("chats").document(chatId).collection("messages")
                 .orderBy("timestamp", Query.Direction.ASCENDING)
+                .limitToLast(pageSize.coerceAtLeast(1).toLong())
                 .addSnapshotListener { snapshot, error ->
                     if (error != null) {
                         Log.e("ChatRepository", "Error fetching messages", error)
@@ -579,6 +584,40 @@ class ChatRepository {
                 listener.remove()
             }
         }
+    }
+
+    suspend fun loadOlderMessagesBefore(
+        chatId: String,
+        beforeTimestamp: Timestamp,
+        otherUserIdHint: String = "",
+        pageSize: Int = DEFAULT_MESSAGE_PAGE_SIZE
+    ): Pair<List<Message>, Boolean> = withContext(Dispatchers.IO) {
+        if (chatId.isBlank() || chatId == NEW_CHAT_ID) return@withContext emptyList<Message>() to false
+        val snapshot = db.collection("chats").document(chatId).collection("messages")
+            .orderBy("timestamp", Query.Direction.DESCENDING)
+            .whereLessThan("timestamp", beforeTimestamp)
+            .limit(pageSize.coerceAtLeast(1).toLong())
+            .get()
+            .await()
+
+        val rawAscending = snapshot.documents
+            .mapNotNull { it.toMessageSafe() }
+            .asReversed()
+        if (rawAscending.isEmpty()) {
+            return@withContext emptyList<Message>() to false
+        }
+
+        val myUid = auth.currentUser?.uid.orEmpty()
+        val resolvedOtherUid = otherUserIdHint.ifBlank {
+            chatsCache[myUid]?.find { it.id == chatId }?.participants?.find { it != myUid }
+                ?: rawAscending.firstOrNull { it.senderId != myUid }?.senderId
+                ?: myUid
+        }
+        val decrypted = rawAscending.map { msg ->
+            decryptMessage(chatId, msg, myUid, resolvedOtherUid)
+        }
+        val hasMore = snapshot.documents.size >= pageSize
+        decrypted to hasMore
     }
 
     suspend fun sendMessageOrThrow(
@@ -781,18 +820,17 @@ class ChatRepository {
                 lastMsg["senderId"] == otherUserId &&
                 (lastMsg["status"] as? String ?: "sent") != "seen"
 
-            // Single-field inequality avoids composite index while matching unseen messages.
+            if (unreadFromMap == 0L && !lastMessageFromOtherUnseen) {
+                return@withContext
+            }
+
+            // Bounded query only runs when unreadCount or lastMessage indicates unseen messages.
             val unseenFromOther = chatRef.collection("messages")
                 .whereNotEqualTo("status", "seen")
+                .limit(200)
                 .get().await()
                 .documents
                 .filter { doc -> doc.getString("senderId") == otherUserId }
-
-            val shouldFullMark =
-                unreadFromMap > 0L || lastMessageFromOtherUnseen || unseenFromOther.isNotEmpty()
-            if (!shouldFullMark) {
-                return@withContext
-            }
 
             val headerBatch = db.batch()
             val seenAt = Timestamp.now()
@@ -858,7 +896,24 @@ class ChatRepository {
 
     companion object {
         const val NEW_CHAT_ID = "__new__"
+        const val DEFAULT_MESSAGE_PAGE_SIZE = 50
         val instance: ChatRepository by lazy { ChatRepository() }
+
+        internal fun mergePaginatedMessages(
+            older: List<Message>,
+            latest: List<Message>
+        ): List<Message> {
+            if (older.isEmpty()) return latest
+            if (latest.isEmpty()) return older
+            val byId = LinkedHashMap<String, Message>(older.size + latest.size)
+            older.forEach { if (it.id.isNotBlank()) byId[it.id] = it }
+            latest.forEach { if (it.id.isNotBlank()) byId[it.id] = it }
+            return byId.values.sortedWith(
+                compareBy<Message> { it.timestamp.seconds }
+                    .thenBy { it.timestamp.nanoseconds }
+                    .thenBy { it.id }
+            )
+        }
 
         private val profileCache = ConcurrentHashMap<String, UserProfile>()
         private val chatsCache = ConcurrentHashMap<String, List<Chat>>()

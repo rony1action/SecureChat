@@ -297,8 +297,8 @@ fun CallOverlayContent(
                 ) {
                     if (!callState.isVideoCall || !showRemoteFullScreen) {
                         UserAvatarWithPresence(
-                            photoUrl = null,
-                            email = "",
+                            photoUrl = callState.peerPhotoUrl,
+                            email = callState.peerEmail,
                             displayName = displayName,
                             isOnline = false,
                             size = 96.dp,

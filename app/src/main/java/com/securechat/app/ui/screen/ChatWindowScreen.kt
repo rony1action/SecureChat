@@ -78,6 +78,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.emoji2.emojipicker.EmojiPickerView
 import coil.compose.SubcomposeAsyncImage
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -158,6 +160,11 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
         if (chatId == ChatRepository.NEW_CHAT_ID) emptyList() else repository.getCachedMessages(chatId)
     }
     var messages by remember(chatId) { mutableStateOf(initialMessages.orEmpty()) }
+    var olderMessages by remember(chatId) { mutableStateOf<List<Message>>(emptyList()) }
+    var hasMoreOlder by remember(chatId) {
+        mutableStateOf((initialMessages?.size ?: 0) >= ChatRepository.DEFAULT_MESSAGE_PAGE_SIZE)
+    }
+    var isLoadingOlder by remember(chatId) { mutableStateOf(false) }
     var isLoadingMessages by remember(chatId) { mutableStateOf(initialMessages == null) }
     var messagesError by remember { mutableStateOf(false) }
     var messagesRetryKey by remember { mutableIntStateOf(0) }
@@ -331,6 +338,9 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
             }
             .collectLatest { loaded ->
                 messages = loaded
+                if (olderMessages.isEmpty()) {
+                    hasMoreOlder = loaded.size >= ChatRepository.DEFAULT_MESSAGE_PAGE_SIZE
+                }
                 if (pendingMessages.isNotEmpty()) {
                     val loadedIds = loaded.mapTo(HashSet(loaded.size)) { it.id }
                     pendingMessages = pendingMessages.filterNot { loadedIds.contains(it.localId) }
@@ -420,6 +430,10 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
         }
     }
 
+    val mergedMessages = remember(olderMessages, messages) {
+        ChatRepository.mergePaginatedMessages(olderMessages, messages)
+    }
+
     val viewerShowOnline = myUserProfile?.showOnlineStatus != false
 
     ChatWindowContent(
@@ -429,8 +443,31 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
         otherUser = otherUser,
         isOtherTyping = isOtherTyping,
         viewerShowOnline = viewerShowOnline,
-        messages = messages,
+        messages = mergedMessages,
         pendingMessages = pendingMessages,
+        hasMoreOlder = hasMoreOlder,
+        isLoadingOlder = isLoadingOlder,
+        onLoadOlderMessages = {
+            val oldest = mergedMessages.firstOrNull()
+            if (!isLoadingOlder && hasMoreOlder && oldest != null && activeChatId != ChatRepository.NEW_CHAT_ID) {
+                isLoadingOlder = true
+                scope.launch {
+                    runCatching {
+                        repository.loadOlderMessagesBefore(
+                            chatId = activeChatId,
+                            beforeTimestamp = oldest.timestamp,
+                            otherUserIdHint = otherUserId
+                        )
+                    }.onSuccess { (olderPage, moreAvailable) ->
+                        olderMessages = ChatRepository.mergePaginatedMessages(olderPage, olderMessages)
+                        hasMoreOlder = moreAvailable && olderPage.isNotEmpty()
+                    }.onFailure {
+                        hasMoreOlder = false
+                    }
+                    isLoadingOlder = false
+                }
+            }
+        },
         isLoadingMessages = isLoadingMessages,
         messagesError = messagesError,
         text = text,
@@ -506,6 +543,9 @@ internal fun ChatWindowContent(
     viewerShowOnline: Boolean = true,
     messages: List<Message>,
     pendingMessages: List<PendingOutgoingMessage>,
+    hasMoreOlder: Boolean = false,
+    isLoadingOlder: Boolean = false,
+    onLoadOlderMessages: () -> Unit = {},
     isLoadingMessages: Boolean,
     messagesError: Boolean,
     text: String,
@@ -925,6 +965,30 @@ internal fun ChatWindowContent(
                                 bottom = innerPadding.calculateBottomPadding() + 12.dp
                             )
                         ) {
+                            if (hasMoreOlder || isLoadingOlder) {
+                                item(key = "load_older_header", contentType = "load_older") {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 8.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (isLoadingOlder) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(24.dp),
+                                                strokeWidth = 2.dp
+                                            )
+                                        } else {
+                                            TextButton(
+                                                onClick = onLoadOlderMessages,
+                                                modifier = Modifier.sizeIn(minHeight = 48.dp)
+                                            ) {
+                                                Text(stringResource(R.string.action_load_older_messages))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             items(
                                 items = timelineItems,
                                 key = { it.key },
@@ -1382,108 +1446,42 @@ internal fun buildChatTimelineItems(
 
 @Composable
 fun EmojiPicker(onEmojiSelected: (String) -> Unit) {
-    val allEmojis = remember {
-        listOf(
-            "😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣", "😊", "😇",
-            "🙂", "🙃", "😉", "😌", "😍", "🥰", "😘", "😗", "😙", "😚",
-            "❤️", "🩷", "💕", "💖", "💘", "👍", "👎", "😮", "😢", "😠",
-            "😋", "😛", "😝", "😜", "🤪", "🤨", "🧐", "🤓", "😎", "🤩",
-            "🥳", "😏", "😒", "😞", "😔", "😟", "😕", "🙁", "☹️", "😣",
-            "😖", "😫", "😩", "🥺", "😭", "😤", "😡", "🤬", "🤯", "😳",
-            "🥵", "🥶", "😱", "😨", "😰", "😥", "😓", "🤗", "🤔", "🤭",
-            "🤫", "🤥", "😶", "😐", "😑", "😬", "🙄", "😯", "😦", "😧",
-            "😲", "🥱", "😴", "🤤", "😪", "😵", "🤐", "🥴", "🤢", "🤮",
-            "🤧", "😷", "🤒", "🤕", "🤑", "🤠", "😈", "👿", "🔥", "✨",
-            "👻", "💀", "👽", "🤖", "😺", "😸", "😻", "😼", "😽", "😿"
+    val quickEmojis = remember {
+        listOf("😀", "❤️", "😂", "😮", "😢", "👍", "🔥", "🎉")
+    }
+    val reducedMotion = com.securechat.app.ui.components.rememberPrefersReducedMotion()
+    val sharedPhase = if (reducedMotion) {
+        0f
+    } else {
+        val transition = rememberInfiniteTransition(label = "emoji_picker_feelings")
+        val phase by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = (2.0 * PI).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2200, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "emoji_picker_phase"
         )
+        phase
     }
-    val loveEmojis = remember {
-        listOf("❤️", "🩷", "🧡", "💛", "💙", "💜", "💕", "💞", "💓", "💗", "💖", "💘", "😍", "🥰", "😘", "😻", "🤗", "🥹")
-    }
-    val happyEmojis = remember {
-        listOf("😀", "😃", "😄", "😁", "😆", "😅", "😂", "🤣", "😊", "😇", "😉", "😌", "😋", "😜", "🤪", "🥳", "🤩", "😎")
-    }
-    val moodEmojis = remember {
-        listOf("👍", "👎", "😮", "🤯", "😱", "😢", "😭", "🥺", "😞", "😔", "😒", "🙄", "😤", "😠", "😡", "🤬", "💔", "🔥")
-    }
-
-    val tabs = listOf(
-        0 to stringResource(R.string.emoji_tab_all),
-        1 to stringResource(R.string.emoji_tab_love),
-        2 to stringResource(R.string.emoji_tab_happy),
-        3 to stringResource(R.string.emoji_tab_feelings)
-    )
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    val activeList = when (selectedTab) {
-        1 -> loveEmojis
-        2 -> happyEmojis
-        3 -> moodEmojis
-        else -> allEmojis
-    }
-
-    val transition = rememberInfiniteTransition(label = "emoji_picker_feelings")
-    val sharedPhase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "emoji_picker_phase"
-    )
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .height(256.dp),
+            .height(312.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLow
     ) {
-        Column {
+        Column(modifier = Modifier.fillMaxSize()) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                tabs.forEach { (id, label) ->
-                    val isSelected = selectedTab == id
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = if (isSelected) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            Color.Transparent
-                        },
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(16.dp))
-                            .clickable { selectedTab = id }
-                    ) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (isSelected) {
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
-                    }
-                }
-            }
-            LazyVerticalGrid(
-                columns = GridCells.Adaptive(48.dp),
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                items(
-                    count = activeList.size,
-                    key = { "${selectedTab}_${activeList[it]}" },
-                    contentType = { "emoji" }
-                ) { idx ->
-                    val emoji = activeList[idx]
+                quickEmojis.forEachIndexed { idx, emoji ->
                     Box(
                         modifier = Modifier
                             .size(48.dp)
@@ -1493,13 +1491,30 @@ fun EmojiPicker(onEmojiSelected: (String) -> Unit) {
                     ) {
                         AnimatedFeelingEmoji(
                             emoji = emoji,
-                            fontSize = 24.sp,
+                            fontSize = 22.sp,
                             externalPhaseRad = sharedPhase + idx * 0.38f,
-                            intensity = 0.45f
+                            intensity = 0.45f,
+                            enableNotoLottie = false
                         )
                     }
                 }
             }
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+            )
+            AndroidView(
+                factory = { ctx ->
+                    EmojiPickerView(ctx).apply {
+                        setOnEmojiPickedListener { picked ->
+                            onEmojiSelected(picked.emoji)
+                        }
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            )
         }
     }
 }

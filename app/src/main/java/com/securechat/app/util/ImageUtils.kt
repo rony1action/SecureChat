@@ -58,13 +58,19 @@ object ImageUtils {
 
             scaled.recycle()
 
-            if (jpegBytes.size * 4 / 3 > 550 * 1024) {
+            if (jpegBytes.size * 4 / 3 > MAX_ENCODED_DATA_URI_BYTES) {
                 return@withContext null
             }
 
-            "data:image/jpeg;base64," + Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+            val dataUri = "data:image/jpeg;base64," + Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+            if (dataUri.toByteArray(Charsets.UTF_8).size > MAX_ENCODED_DATA_URI_BYTES) {
+                return@withContext null
+            }
+            dataUri
         }.getOrNull()
     }
+
+    private const val MAX_ENCODED_DATA_URI_BYTES = 520 * 1024
 
     private fun computeInSampleSize(width: Int, height: Int, targetMax: Int): Int {
         var inSampleSize = 1

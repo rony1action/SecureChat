@@ -14,20 +14,22 @@ import java.util.Date
 class CallServiceAndProfileTest {
 
     @Test
-    fun buildIceServerUrlsIncludesFreeGoogleStunAndOptionalTurnRelay() {
+    fun buildIceServerUrlsIncludesFreeGoogleAndCloudflareStunAndOptionalTurnRelay() {
         val defaultUrls = CallService.buildIceServerUrls()
         assertTrue(defaultUrls.any { it.startsWith("stun:stun.l.google.com:") })
-        assertEquals(4, defaultUrls.size)
+        assertTrue(defaultUrls.any { it.startsWith("stun:stun.cloudflare.com:") })
+        assertEquals(5, defaultUrls.size)
 
         val withTurn = CallService.buildIceServerUrls(
             CallService.IceRelayConfig(
-                turnUrl = "  turn:relay.example.org:3478  ",
+                turnUrl = "  turn:relay.example.org:3478 , turns:relay.example.org:443  ",
                 turnUsername = "user",
                 turnPassword = "secret"
             )
         )
-        assertEquals(5, withTurn.size)
-        assertEquals("turn:relay.example.org:3478", withTurn.last())
+        assertEquals(7, withTurn.size)
+        assertEquals("turn:relay.example.org:3478", withTurn[5])
+        assertEquals("turns:relay.example.org:443", withTurn[6])
     }
 
     @Test

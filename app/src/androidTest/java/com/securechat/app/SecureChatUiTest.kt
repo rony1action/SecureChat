@@ -14,7 +14,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.doubleClick
 import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -270,6 +272,9 @@ class SecureChatUiTest {
         composeRule.onNodeWithContentDescription("Send message").performClick()
         composeRule.onNodeWithContentDescription("End-to-end encrypted").assertDoesNotExist()
         composeRule.onNodeWithContentDescription("Message image").assertIsDisplayed().performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000) {
+            composeRule.onAllNodesWithContentDescription("Fullscreen message image").fetchSemanticsNodes().isNotEmpty()
+        }
         composeRule.onNodeWithContentDescription("Fullscreen message image").assertIsDisplayed()
         // Message composer bar must be hidden while previewing an image
         composeRule.onNodeWithContentDescription("Send message").assertDoesNotExist()
@@ -558,6 +563,9 @@ class SecureChatUiTest {
 
         // Tap image to open fullscreen preview -> no message bar and no reactions shown
         composeRule.onNodeWithContentDescription("Message image").performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000) {
+            composeRule.onAllNodesWithContentDescription("Fullscreen message image").fetchSemanticsNodes().isNotEmpty()
+        }
         composeRule.onNodeWithContentDescription("Fullscreen message image").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("Send message").assertDoesNotExist()
         composeRule.onNodeWithContentDescription("React with Wow").assertDoesNotExist()
@@ -915,5 +923,74 @@ class SecureChatUiTest {
         }
         composeRule.onNodeWithText("Thanks Bob").assertIsDisplayed()
         composeRule.onAllNodesWithText("Reply to Bob").assertCountEquals(0)
+    }
+
+    @Test
+    fun doubleTapBubbleTriggersLoveReaction() {
+        var reactedKey: String? = null
+        composeRule.setContent {
+            SecureChatTheme(forcedSelection = ThemeSelection.LIGHT) {
+                var messages by remember {
+                    mutableStateOf(
+                        listOf(
+                            Message(
+                                id = "msg_heart_1",
+                                text = "Tap twice on me",
+                                senderId = "uid_bob",
+                                timestamp = Timestamp(Date(1_700_000_000_000L)),
+                                status = "sent"
+                            )
+                        )
+                    )
+                }
+                val snackbarHostState = remember { SnackbarHostState() }
+
+                ChatWindowContent(
+                    chatId = "chat_heart",
+                    otherUserId = "uid_bob",
+                    currentUserId = "uid_alice",
+                    otherUser = UserProfile(uid = "uid_bob", displayName = "Bob", status = "online"),
+                    isOtherTyping = false,
+                    messages = messages,
+                    pendingMessages = emptyList(),
+                    isLoadingMessages = false,
+                    messagesError = false,
+                    text = "",
+                    onTextChange = {},
+                    selectedImageModel = null,
+                    onRemoveImage = {},
+                    showEmojiPicker = false,
+                    onShowEmojiPickerChange = {},
+                    viewingImage = null,
+                    onViewingImageChange = {},
+                    isSending = false,
+                    isCompressingImage = false,
+                    snackbarHostState = snackbarHostState,
+                    onBackClick = {},
+                    onRetryLoadMessages = {},
+                    onPickImageClick = {},
+                    onSendMessage = {},
+                    onRetryFailedMessage = {},
+                    onToggleReaction = { msg, reaction ->
+                        reactedKey = reaction.key
+                        messages = messages.map {
+                            if (it.id == msg.id) {
+                                it.copy(reactions = it.reactions + ("uid_alice" to reaction.key))
+                            } else {
+                                it
+                            }
+                        }
+                    }
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Tap twice on me").performTouchInput {
+            doubleClick()
+        }
+        composeRule.waitUntil(timeoutMillis = 3_000) {
+            composeRule.onAllNodesWithContentDescription("Toggle Love reaction").fetchSemanticsNodes().isNotEmpty()
+        }
+        assertEquals(MessageReaction.LOVE.key, reactedKey)
     }
 }

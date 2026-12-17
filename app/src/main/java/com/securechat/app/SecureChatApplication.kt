@@ -16,6 +16,7 @@ import coil.key.Keyer
 import coil.memory.MemoryCache
 import coil.request.Options
 import com.securechat.app.crypto.KeyManager
+import com.securechat.app.update.UpdateWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.security.MessageDigest
@@ -25,6 +26,7 @@ class SecureChatApplication : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         KeyManager.init(this)
+        UpdateWorker.schedule(this)
     }
 
     override fun newImageLoader(): ImageLoader {
