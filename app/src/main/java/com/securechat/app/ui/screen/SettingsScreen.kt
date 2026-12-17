@@ -10,9 +10,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.outlined.BatteryChargingFull
+import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DarkMode
 import androidx.compose.material.icons.outlined.Key
@@ -27,11 +35,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import android.content.ClipData
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
@@ -44,6 +52,7 @@ import androidx.compose.ui.unit.dp
 import com.securechat.app.R
 import com.securechat.app.data.model.UserProfile
 import com.securechat.app.data.repository.ChatRepository
+import com.securechat.app.service.CallService
 import com.securechat.app.ui.components.UserAvatarWithPresence
 import com.securechat.app.ui.theme.LocalThemeController
 import com.securechat.app.ui.theme.ThemeSelection
@@ -68,19 +77,47 @@ fun SettingsScreen(
         mutableStateOf(repository.needsKeyRecoveryRestore())
     }
     var showRecoveryDialog by rememberSaveable { mutableStateOf(false) }
+    var forceRestoreMode by rememberSaveable { mutableStateOf(false) }
     var showRotateConfirmDialog by rememberSaveable { mutableStateOf(false) }
     var recoveryRestoreInput by rememberSaveable { mutableStateOf("") }
     var recoveryError by remember { mutableStateOf<String?>(null) }
     var isRecoveryBusy by remember { mutableStateOf(false) }
+    var showTurnRelayDialog by rememberSaveable { mutableStateOf(false) }
     var showLogoutDialog by rememberSaveable { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
     val clipboard = LocalClipboard.current
+    val context = LocalContext.current
+    val backupSyncError by repository.observeBackupSyncError().collectAsState()
+
+    var savedRelayConfig by remember { mutableStateOf(CallService.loadIceRelayConfig(context)) }
+    var turnUrlInput by rememberSaveable { mutableStateOf(savedRelayConfig.turnUrl) }
+    var turnUsernameInput by rememberSaveable { mutableStateOf(savedRelayConfig.turnUsername) }
+    var turnPasswordInput by rememberSaveable { mutableStateOf(savedRelayConfig.turnPassword) }
+    var turnRelayError by remember { mutableStateOf<String?>(null) }
+    var isIgnoringBatteryOpt by remember {
+        mutableStateOf(isAppIgnoringBatteryOptimizations(context))
+    }
+
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                isIgnoringBatteryOpt = isAppIgnoringBatteryOptimizations(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val themeController = LocalThemeController.current
     val copiedMsg = stringResource(R.string.recovery_copied_snackbar)
     val rotatedMsg = stringResource(R.string.recovery_rotated_snackbar)
     val restoredMsg = stringResource(R.string.recovery_restored_snackbar)
     val invalidRecoveryMsg = stringResource(R.string.recovery_error_invalid)
+    val noBackupMsg = stringResource(R.string.recovery_error_no_backup)
+    val permissionBackupMsg = stringResource(R.string.recovery_error_permission)
+    val turnSavedMsg = stringResource(R.string.call_config_saved)
+    val turnInvalidMsg = stringResource(R.string.call_config_invalid)
 
     LaunchedEffect(currentUser?.uid) {
         currentUser?.uid?.let { uid ->
@@ -114,10 +151,17 @@ fun SettingsScreen(
         },
         recoveryCode = recoveryCode,
         needsRecoveryRestore = needsRecoveryRestore,
+        backupSyncError = backupSyncError,
         showRecoveryDialog = showRecoveryDialog,
         onShowRecoveryDialogChange = { show ->
             recoveryError = null
+            if (!show) forceRestoreMode = false
             showRecoveryDialog = show
+        },
+        forceRestoreMode = forceRestoreMode,
+        onForceRestoreModeChange = {
+            recoveryError = null
+            forceRestoreMode = it
         },
         showRotateConfirmDialog = showRotateConfirmDialog,
         onShowRotateConfirmDialogChange = { showRotateConfirmDialog = it },
@@ -144,10 +188,16 @@ fun SettingsScreen(
                     needsRecoveryRestore = repository.needsKeyRecoveryRestore()
                     recoveryRestoreInput = ""
                     recoveryError = null
+                    forceRestoreMode = false
                     showRecoveryDialog = false
                     snackbarHostState.showSnackbar(restoredMsg)
                 } else {
-                    recoveryError = invalidRecoveryMsg
+                    val err = result.exceptionOrNull()
+                    recoveryError = when (err) {
+                        is ChatRepository.BackupPermissionDeniedException -> permissionBackupMsg
+                        is ChatRepository.NoRecoveryBackupFoundException -> noBackupMsg
+                        else -> invalidRecoveryMsg
+                    }
                 }
             }
         },
@@ -160,11 +210,56 @@ fun SettingsScreen(
                 result.onSuccess { newCode ->
                     recoveryCode = newCode
                     needsRecoveryRestore = false
+                    forceRestoreMode = false
                     recoveryError = null
                     showRecoveryDialog = true
                     snackbarHostState.showSnackbar(rotatedMsg)
+                }.onFailure { err ->
+                    val message = if (err is ChatRepository.BackupPermissionDeniedException) {
+                        permissionBackupMsg
+                    } else {
+                        err.message ?: permissionBackupMsg
+                    }
+                    snackbarHostState.showSnackbar(message)
                 }
             }
+        },
+        hasCustomTurnRelay = savedRelayConfig.turnUrl.isNotBlank(),
+        turnRelayHostSummary = savedRelayConfig.turnUrl,
+        showTurnRelayDialog = showTurnRelayDialog,
+        onShowTurnRelayDialogChange = {
+            turnRelayError = null
+            showTurnRelayDialog = it
+        },
+        turnUrlInput = turnUrlInput,
+        onTurnUrlChange = {
+            turnUrlInput = it
+            turnRelayError = null
+        },
+        turnUsernameInput = turnUsernameInput,
+        onTurnUsernameChange = { turnUsernameInput = it },
+        turnPasswordInput = turnPasswordInput,
+        onTurnPasswordChange = { turnPasswordInput = it },
+        turnRelayError = turnRelayError,
+        onSaveTurnRelayConfig = {
+            val cleanUrl = turnUrlInput.trim()
+            if (cleanUrl.isNotBlank() && !cleanUrl.startsWith("turn:") && !cleanUrl.startsWith("turns:")) {
+                turnRelayError = turnInvalidMsg
+            } else {
+                val updated = CallService.IceRelayConfig(
+                    turnUrl = cleanUrl,
+                    turnUsername = turnUsernameInput.trim(),
+                    turnPassword = turnPasswordInput
+                )
+                CallService.saveIceRelayConfig(context, updated)
+                savedRelayConfig = updated
+                showTurnRelayDialog = false
+                scope.launch { snackbarHostState.showSnackbar(turnSavedMsg) }
+            }
+        },
+        isIgnoringBatteryOptimizations = isIgnoringBatteryOpt,
+        onRequestIgnoreBatteryOptimizations = {
+            openBatteryOptimizationSettings(context)
         },
         snackbarHostState = snackbarHostState,
         showBackButton = showBackButton,
@@ -188,8 +283,11 @@ fun SettingsScreenContent(
     onToggleOnlineStatus: (Boolean) -> Unit,
     recoveryCode: String? = null,
     needsRecoveryRestore: Boolean = false,
+    backupSyncError: String? = null,
     showRecoveryDialog: Boolean = false,
     onShowRecoveryDialogChange: (Boolean) -> Unit = {},
+    forceRestoreMode: Boolean = false,
+    onForceRestoreModeChange: (Boolean) -> Unit = {},
     showRotateConfirmDialog: Boolean = false,
     onShowRotateConfirmDialogChange: (Boolean) -> Unit = {},
     recoveryRestoreInput: String = "",
@@ -199,6 +297,20 @@ fun SettingsScreenContent(
     onCopyRecoveryCode: (String) -> Unit = {},
     onRestoreWithRecoveryCode: () -> Unit = {},
     onRotateKeysConfirm: () -> Unit = {},
+    hasCustomTurnRelay: Boolean = false,
+    turnRelayHostSummary: String = "",
+    showTurnRelayDialog: Boolean = false,
+    onShowTurnRelayDialogChange: (Boolean) -> Unit = {},
+    turnUrlInput: String = "",
+    onTurnUrlChange: (String) -> Unit = {},
+    turnUsernameInput: String = "",
+    onTurnUsernameChange: (String) -> Unit = {},
+    turnPasswordInput: String = "",
+    onTurnPasswordChange: (String) -> Unit = {},
+    turnRelayError: String? = null,
+    onSaveTurnRelayConfig: () -> Unit = {},
+    isIgnoringBatteryOptimizations: Boolean = false,
+    onRequestIgnoreBatteryOptimizations: () -> Unit = {},
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     showBackButton: Boolean = true,
     bottomContentPadding: Dp = 0.dp,
@@ -207,13 +319,14 @@ fun SettingsScreenContent(
     onBackClick: () -> Unit,
     onLogoutConfirm: () -> Unit
 ) {
+    val inRestoreMode = forceRestoreMode || needsRecoveryRestore || recoveryCode.isNullOrBlank()
     if (showRecoveryDialog) {
         AlertDialog(
             onDismissRequest = { if (!isRecoveryBusy) onShowRecoveryDialogChange(false) },
             title = {
                 Text(
                     text = stringResource(
-                        if (needsRecoveryRestore || recoveryCode.isNullOrBlank()) {
+                        if (inRestoreMode) {
                             R.string.recovery_dialog_restore_title
                         } else {
                             R.string.recovery_dialog_view_title
@@ -223,7 +336,7 @@ fun SettingsScreenContent(
                 )
             },
             text = {
-                if (needsRecoveryRestore || recoveryCode.isNullOrBlank()) {
+                if (inRestoreMode) {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(
                             text = stringResource(R.string.recovery_dialog_restore_desc),
@@ -254,6 +367,7 @@ fun SettingsScreenContent(
                         }
                     }
                 } else {
+                    val activeCode = recoveryCode.orEmpty()
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         Text(
                             text = stringResource(R.string.recovery_dialog_view_desc),
@@ -266,7 +380,7 @@ fun SettingsScreenContent(
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                         ) {
                             Text(
-                                text = recoveryCode,
+                                text = activeCode,
                                 style = MaterialTheme.typography.bodyMedium.copy(
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.SemiBold
@@ -293,6 +407,13 @@ fun SettingsScreenContent(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(stringResource(R.string.recovery_action_rotate))
                         }
+                        TextButton(
+                            onClick = { onForceRestoreModeChange(true) },
+                            enabled = !isRecoveryBusy,
+                            modifier = Modifier.sizeIn(minHeight = 48.dp)
+                        ) {
+                            Text(stringResource(R.string.recovery_action_switch_restore))
+                        }
                     }
                 }
             },
@@ -306,7 +427,7 @@ fun SettingsScreenContent(
                 }
             },
             confirmButton = {
-                if (needsRecoveryRestore || recoveryCode.isNullOrBlank()) {
+                if (inRestoreMode) {
                     Button(
                         onClick = onRestoreWithRecoveryCode,
                         enabled = !isRecoveryBusy && recoveryRestoreInput.isNotBlank(),
@@ -315,8 +436,9 @@ fun SettingsScreenContent(
                         Text(stringResource(R.string.recovery_action_restore))
                     }
                 } else {
+                    val activeCode = recoveryCode.orEmpty()
                     Button(
-                        onClick = { onCopyRecoveryCode(recoveryCode) },
+                        onClick = { onCopyRecoveryCode(activeCode) },
                         modifier = Modifier.sizeIn(minHeight = 48.dp)
                     ) {
                         Icon(
@@ -327,6 +449,69 @@ fun SettingsScreenContent(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(stringResource(R.string.recovery_action_copy))
                     }
+                }
+            }
+        )
+    }
+
+    if (showTurnRelayDialog) {
+        AlertDialog(
+            onDismissRequest = { onShowTurnRelayDialogChange(false) },
+            title = {
+                Text(
+                    text = stringResource(R.string.call_config_dialog_title),
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.call_config_dialog_desc),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = turnUrlInput,
+                        onValueChange = onTurnUrlChange,
+                        label = { Text(stringResource(R.string.call_config_turn_url_label)) },
+                        isError = turnRelayError != null,
+                        supportingText = turnRelayError?.let { err -> { Text(err) } },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = turnUsernameInput,
+                        onValueChange = onTurnUsernameChange,
+                        label = { Text(stringResource(R.string.call_config_turn_user_label)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = turnPasswordInput,
+                        onValueChange = onTurnPasswordChange,
+                        label = { Text(stringResource(R.string.call_config_turn_pass_label)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { onShowTurnRelayDialogChange(false) },
+                    modifier = Modifier.sizeIn(minHeight = 48.dp)
+                ) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = onSaveTurnRelayConfig,
+                    modifier = Modifier.sizeIn(minHeight = 48.dp)
+                ) {
+                    Text(stringResource(R.string.call_config_save))
                 }
             }
         )
@@ -459,12 +644,16 @@ fun SettingsScreenContent(
                     .widthIn(max = 560.dp)
                     .fillMaxSize()
                     .consumeWindowInsets(innerPadding)
+                    .padding(
+                        top = innerPadding.calculateTopPadding(),
+                        bottom = innerPadding.calculateBottomPadding() + bottomContentPadding
+                    )
                     .verticalScroll(rememberScrollState())
                     .padding(
                         start = 16.dp,
                         end = 16.dp,
-                        top = innerPadding.calculateTopPadding() + 24.dp,
-                        bottom = innerPadding.calculateBottomPadding() + bottomContentPadding + 24.dp
+                        top = 24.dp,
+                        bottom = 24.dp
                     ),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -586,12 +775,12 @@ fun SettingsScreenContent(
                     ) {
                         SettingsRowIcon(
                             icon = Icons.Outlined.Key,
-                            containerColor = if (needsRecoveryRestore) {
+                            containerColor = if (needsRecoveryRestore || backupSyncError != null) {
                                 MaterialTheme.colorScheme.errorContainer
                             } else {
                                 MaterialTheme.colorScheme.primaryContainer
                             },
-                            contentColor = if (needsRecoveryRestore) {
+                            contentColor = if (needsRecoveryRestore || backupSyncError != null) {
                                 MaterialTheme.colorScheme.onErrorContainer
                             } else {
                                 MaterialTheme.colorScheme.onPrimaryContainer
@@ -606,18 +795,91 @@ fun SettingsScreenContent(
                             )
                             Text(
                                 text = stringResource(
-                                    if (needsRecoveryRestore) {
-                                        R.string.settings_recovery_code_subtitle_restore
-                                    } else {
-                                        R.string.settings_recovery_code_subtitle_ready
+                                    when {
+                                        needsRecoveryRestore -> R.string.settings_recovery_code_subtitle_restore
+                                        backupSyncError != null -> R.string.settings_backup_permission_warning
+                                        else -> R.string.settings_recovery_code_subtitle_ready
                                     }
                                 ),
                                 style = MaterialTheme.typography.bodySmall,
-                                color = if (needsRecoveryRestore) {
+                                color = if (needsRecoveryRestore || backupSyncError != null) {
                                     MaterialTheme.colorScheme.error
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 }
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(24.dp))
+                SettingsSectionTitle(stringResource(R.string.settings_section_calling))
+                SettingsGroupCard {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .sizeIn(minHeight = 64.dp)
+                            .clickable(role = Role.Button) { onShowTurnRelayDialogChange(true) }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SettingsRowIcon(
+                            icon = Icons.Outlined.Call,
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Spacer(modifier = Modifier.width(16.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.settings_call_config_title),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (hasCustomTurnRelay && turnRelayHostSummary.isNotBlank()) {
+                                    stringResource(R.string.settings_call_config_ready, turnRelayHostSummary)
+                                } else {
+                                    stringResource(R.string.settings_call_config_missing)
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .sizeIn(minHeight = 64.dp)
+                            .clickable(role = Role.Button) { onRequestIgnoreBatteryOptimizations() }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SettingsRowIcon(
+                            icon = Icons.Outlined.BatteryChargingFull,
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Spacer(modifier = Modifier.width(16.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.settings_battery_opt_title),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = stringResource(
+                                    if (isIgnoringBatteryOptimizations) {
+                                        R.string.settings_battery_opt_unrestricted
+                                    } else {
+                                        R.string.settings_battery_opt_restricted
+                                    }
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
@@ -654,7 +916,7 @@ fun SettingsScreenContent(
 }
 
 @Composable
-private fun SettingsGroupCard(content: @Composable () -> Unit) {
+private fun SettingsGroupCard(content: @Composable ColumnScope.() -> Unit) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -663,7 +925,7 @@ private fun SettingsGroupCard(content: @Composable () -> Unit) {
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
-        content()
+        Column(modifier = Modifier.fillMaxWidth(), content = content)
     }
 }
 
@@ -753,5 +1015,23 @@ fun RowScope.ThemeOption(
                 textAlign = TextAlign.Center
             )
         }
+    }
+}
+
+private fun isAppIgnoringBatteryOptimizations(context: Context): Boolean {
+    val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+    return pm.isIgnoringBatteryOptimizations(context.packageName)
+}
+
+private fun openBatteryOptimizationSettings(context: Context) {
+    val directIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+        data = Uri.parse("package:${context.packageName}")
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    runCatching { context.startActivity(directIntent) }.onFailure {
+        val fallbackIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { context.startActivity(fallbackIntent) }
     }
 }

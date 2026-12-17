@@ -41,8 +41,16 @@ data class CallRecord(
     val callerId: String = "",
     val calleeId: String = "",
     val type: String = "voice",
-    val status: String = "initiated",
-    val timestamp: Timestamp = Timestamp.now()
+    val status: String = "ringing",
+    val timestamp: Timestamp = Timestamp.now(),
+    val offerSdp: String = "",
+    val answerSdp: String = ""
+)
+
+data class IceCandidateSignal(
+    val sdp: String = "",
+    val sdpMid: String = "",
+    val sdpMLineIndex: Int = 0
 )
 
 @IgnoreExtraProperties
@@ -82,11 +90,15 @@ data class Message(
     val senderPublicKey: String = "",
     val recipientPublicKey: String = "",
     val reactions: Map<String, String> = emptyMap(),
+    val replyToMessageId: String? = null,
+    val replyToSenderId: String? = null,
+    val replyToText: String? = null,
+    val replyToHasImage: Boolean = false,
     @get:Exclude val isDecryptionFailed: Boolean = false
 ) {
     @get:Exclude
     val isEncrypted: Boolean
-        get() = E2eeCrypto.isCiphertext(text) || E2eeCrypto.isCiphertext(imageUrl)
+        get() = E2eeCrypto.isCiphertext(text) || E2eeCrypto.isCiphertext(imageUrl) || E2eeCrypto.isCiphertext(replyToText)
 }
 
 data class TypingStatus(

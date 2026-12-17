@@ -1,75 +1,87 @@
 package com.securechat.app
 
+import com.google.firebase.Timestamp
+import com.securechat.app.data.model.CallRecord
 import com.securechat.app.data.model.getOptimizedGooglePhotoUrl
 import com.securechat.app.service.CallService
 import com.securechat.app.service.NotificationPayloadFormatter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Date
 
 class CallServiceAndProfileTest {
 
     @Test
-    fun releaseBuildNeverUsesAppSignAndRequiresTokenAuth() {
-        assertEquals(
-            CallService.AuthMode.DISABLED,
-            CallService.resolveAuthMode(
-                isDebugBuild = false,
-                appId = 123456L,
-                debugAppSign = "should-not-be-used-in-release",
-                tokenEndpoint = ""
+    fun buildIceServerUrlsIncludesFreeGoogleStunAndOptionalTurnRelay() {
+        val defaultUrls = CallService.buildIceServerUrls()
+        assertTrue(defaultUrls.any { it.startsWith("stun:stun.l.google.com:") })
+        assertEquals(4, defaultUrls.size)
+
+        val withTurn = CallService.buildIceServerUrls(
+            CallService.IceRelayConfig(
+                turnUrl = "  turn:relay.example.org:3478  ",
+                turnUsername = "user",
+                turnPassword = "secret"
             )
         )
-        assertEquals(
-            CallService.AuthMode.TOKEN_AUTH,
-            CallService.resolveAuthMode(
-                isDebugBuild = false,
-                appId = 123456L,
-                debugAppSign = "",
-                tokenEndpoint = "https://example.com/zego/token"
-            )
-        )
+        assertEquals(5, withTurn.size)
+        assertEquals("turn:relay.example.org:3478", withTurn.last())
     }
 
     @Test
-    fun debugBuildSupportsTokenAuthAndDebugAppSignOrDisabled() {
-        assertEquals(
-            CallService.AuthMode.TOKEN_AUTH,
-            CallService.resolveAuthMode(
-                isDebugBuild = true,
-                appId = 123456L,
-                debugAppSign = "debug-sign",
-                tokenEndpoint = "https://example.com/zego/token"
-            )
+    fun shouldSurfaceIncomingCallFiltersValidRingingOffersOnly() {
+        val now = 1_700_000_100_000L
+        val freshOffer = CallRecord(
+            id = "call_1",
+            participants = listOf("alice", "bob"),
+            callerId = "alice",
+            calleeId = "bob",
+            type = "video",
+            status = "ringing",
+            timestamp = Timestamp(Date(now - 5_000L)),
+            offerSdp = "v=0\r\no=- 123 2 IN IP4 127.0.0.1\r\n"
         )
-        assertEquals(
-            CallService.AuthMode.DEBUG_APP_SIGN,
-            CallService.resolveAuthMode(
-                isDebugBuild = true,
-                appId = 123456L,
-                debugAppSign = "debug-sign",
-                tokenEndpoint = ""
-            )
-        )
-        assertEquals(
-            CallService.AuthMode.DISABLED,
-            CallService.resolveAuthMode(
-                isDebugBuild = true,
-                appId = 0L,
-                debugAppSign = "debug-sign",
-                tokenEndpoint = "https://example.com/zego/token"
-            )
-        )
-    }
 
-    @Test
-    fun parseTokenResponseExtractsTopLevelAndNestedTokens() {
-        assertEquals("tok_abc", CallService.parseTokenResponse("""{"token":"tok_abc"}"""))
-        assertEquals("tok_nested", CallService.parseTokenResponse("""{"data":{"token":"tok_nested"}}"""))
-        assertNull(CallService.parseTokenResponse("""{"token":""}"""))
-        assertNull(CallService.parseTokenResponse("""not json"""))
+        assertTrue(
+            CallService.shouldSurfaceIncomingCall(
+                record = freshOffer,
+                currentUserId = "bob",
+                nowMillis = now,
+                currentActiveCallId = null,
+                alreadyFinalizedIds = emptySet()
+            )
+        )
+        // Caller must not receive own ringing overlay
+        assertFalse(
+            CallService.shouldSurfaceIncomingCall(freshOffer, "alice", now, null, emptySet())
+        )
+        // Requires non-empty offer SDP
+        assertFalse(
+            CallService.shouldSurfaceIncomingCall(freshOffer.copy(offerSdp = ""), "bob", now, null, emptySet())
+        )
+        // Rejects non-ringing status
+        assertFalse(
+            CallService.shouldSurfaceIncomingCall(freshOffer.copy(status = "ended"), "bob", now, null, emptySet())
+        )
+        // Rejects stale offer older than window
+        assertFalse(
+            CallService.shouldSurfaceIncomingCall(
+                freshOffer.copy(timestamp = Timestamp(Date(now - 120_000L))),
+                "bob",
+                now,
+                null,
+                emptySet()
+            )
+        )
+        // Rejects while another call is active or if finalized
+        assertFalse(
+            CallService.shouldSurfaceIncomingCall(freshOffer, "bob", now, "other_call", emptySet())
+        )
+        assertFalse(
+            CallService.shouldSurfaceIncomingCall(freshOffer, "bob", now, null, setOf("call_1"))
+        )
     }
 
     @Test
@@ -88,25 +100,6 @@ class CallServiceAndProfileTest {
             "https://lh3.googleusercontent.com/a/ACg8ocL?sz=50",
             getOptimizedGooglePhotoUrl("https://lh3.googleusercontent.com/a/ACg8ocL?sz=50")
         )
-    }
-
-    @Test
-    fun startCallInvitationReportsUnavailableWhenServiceNotInitialized() {
-        assertFalse(CallService.isCallServiceReady())
-        var errorInvoked = false
-        var receivedMessage: String? = "initial"
-        CallService.startCallInvitation(
-            activity = null,
-            targetUserId = "uid_bob",
-            targetUserName = "Bob",
-            isVideoCall = true,
-            onError = { msg ->
-                errorInvoked = true
-                receivedMessage = msg
-            }
-        )
-        assertTrue(errorInvoked)
-        assertNull(receivedMessage)
     }
 
     @Test

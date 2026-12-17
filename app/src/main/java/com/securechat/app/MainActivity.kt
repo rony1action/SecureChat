@@ -8,7 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import androidx.core.content.ContextCompat
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -16,6 +16,7 @@ import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -32,8 +33,10 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.securechat.app.data.FirebaseConfig
 import com.securechat.app.data.repository.ChatRepository
+import com.securechat.app.service.CallForegroundService
 import com.securechat.app.service.CallService
 import com.securechat.app.service.SecureChatMessagingService
+import com.securechat.app.ui.screen.CallOverlayScreen
 import com.securechat.app.ui.screen.ChatWindowScreen
 import com.securechat.app.ui.screen.HomeScreen
 import com.securechat.app.ui.screen.LoginScreen
@@ -46,15 +49,18 @@ import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.messaging.FirebaseMessaging
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private lateinit var auth: FirebaseAuth
     private val repository = ChatRepository.instance
     private var isSigningIn by mutableStateOf(false)
     private var signInErrorMessage by mutableStateOf<String?>(null)
     private var pendingNotificationTarget by mutableStateOf<Pair<String, String>?>(null)
+    private var pendingAcceptCallAction by mutableStateOf(false)
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -82,7 +88,6 @@ class MainActivity : ComponentActivity() {
                     if (user != null) {
                         lifecycleScope.launch {
                             repository.ensureUserDocument(user)
-                            initZego(user)
                         }
                     }
                 } else {
@@ -111,13 +116,8 @@ class MainActivity : ComponentActivity() {
         auth = FirebaseAuth.getInstance()
         SecureChatMessagingService.ensureNotificationChannel(this)
         pendingNotificationTarget = extractNotificationTarget(intent)
-
-        val initialUser = auth.currentUser
-        if (initialUser != null) {
-            lifecycleScope.launch {
-                initZego(initialUser)
-            }
-        }
+        pendingAcceptCallAction = intent?.getStringExtra(CallForegroundService.EXTRA_CALL_ACTION) ==
+            CallForegroundService.EXTRA_CALL_ACTION_ACCEPT
 
         setContent {
             SecureChatTheme {
@@ -162,6 +162,41 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    val activeCall by CallService.activeCall.collectAsState()
+                    val localVideoTrack by CallService.localVideoTrack.collectAsState()
+                    val remoteVideoTrack by CallService.remoteVideoTrack.collectAsState()
+
+                    // Start or stop persistent background call & message listener service cleanly with auth state
+                    LaunchedEffect(currentUser?.uid) {
+                        val uid = currentUser?.uid
+                        if (uid != null) {
+                            CallForegroundService.startMonitoring(this@MainActivity)
+                        } else {
+                            CallForegroundService.stopMonitoring(this@MainActivity)
+                        }
+                    }
+
+                    // Handle pending call-accept action when launched from an incoming call notification
+                    LaunchedEffect(pendingAcceptCallAction, activeCall?.callId, activeCall?.phase) {
+                        val call = activeCall
+                        if (pendingAcceptCallAction && call != null && call.phase == CallService.CallPhase.RINGING_INCOMING) {
+                            val micGranted = ContextCompat.checkSelfPermission(
+                                this@MainActivity,
+                                Manifest.permission.RECORD_AUDIO
+                            ) == PackageManager.PERMISSION_GRANTED
+                            val camGranted = !call.isVideoCall || ContextCompat.checkSelfPermission(
+                                this@MainActivity,
+                                Manifest.permission.CAMERA
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (micGranted && camGranted) {
+                                pendingAcceptCallAction = false
+                                CallService.acceptIncomingCall(this@MainActivity)
+                            }
+                        } else if (call == null || call.phase != CallService.CallPhase.RINGING_INCOMING) {
+                            pendingAcceptCallAction = false
+                        }
+                    }
+
                     // Open specific conversation when user taps a push notification
                     LaunchedEffect(currentUser?.uid, pendingNotificationTarget) {
                         val target = pendingNotificationTarget
@@ -176,22 +211,46 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    // Handle online status
+                    // Handle online status + foreground/background state for notifications and FGS monitoring
                     val lifecycleOwner = LocalLifecycleOwner.current
                     DisposableEffect(lifecycleOwner, currentUser) {
                         val observer = LifecycleEventObserver { _, event ->
-                            if (currentUser != null) {
-                                when (event) {
-                                    Lifecycle.Event.ON_RESUME -> scope.launch { repository.updateOnlineStatus(true) }
-                                    Lifecycle.Event.ON_PAUSE -> scope.launch { repository.updateOnlineStatus(false) }
-                                    else -> {}
+                            when (event) {
+                                Lifecycle.Event.ON_START -> {
+                                    CallForegroundService.setAppInForeground(true)
+                                    if (currentUser != null) {
+                                        CallForegroundService.startMonitoring(this@MainActivity)
+                                    }
                                 }
+                                Lifecycle.Event.ON_STOP -> {
+                                    CallForegroundService.setAppInForeground(false)
+                                }
+                                Lifecycle.Event.ON_RESUME -> {
+                                    if (currentUser != null) {
+                                        scope.launch { repository.updateOnlineStatus(true) }
+                                    }
+                                }
+                                Lifecycle.Event.ON_PAUSE -> {
+                                    if (currentUser != null) {
+                                        scope.launch { repository.updateOnlineStatus(false) }
+                                    }
+                                }
+                                else -> {}
                             }
                         }
                         lifecycleOwner.lifecycle.addObserver(observer)
                         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
                     }
 
+                    LaunchedEffect(activeCall?.phase) {
+                        val call = activeCall
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                            setShowWhenLocked(call != null)
+                            setTurnScreenOn(call?.phase == CallService.CallPhase.RINGING_INCOMING)
+                        }
+                    }
+
+                    Box(modifier = Modifier.fillMaxSize()) {
                     NavHost(
                         navController = navController,
                         startDestination = if (currentUser != null) "home" else "login",
@@ -243,7 +302,9 @@ class MainActivity : ComponentActivity() {
                                     scope.launch {
                                         repository.updateOnlineStatus(false)
                                         repository.unregisterFcmToken()
-                                        CallService.unInit()
+                                        CallService.endActiveCall()
+                                        CallService.cleanupResources()
+                                        CallForegroundService.stopMonitoring(this@MainActivity)
                                         repository.clearSessionCaches()
                                         val gso = getGoogleSignInOptions()
                                         GoogleSignIn.getClient(this@MainActivity, gso).signOut().addOnCompleteListener {
@@ -272,6 +333,14 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     }
+                    activeCall?.let { call ->
+                        CallOverlayScreen(
+                            callState = call,
+                            localVideoTrack = localVideoTrack,
+                            remoteVideoTrack = remoteVideoTrack
+                        )
+                    }
+                    }
                 }
             }
         }
@@ -294,21 +363,13 @@ class MainActivity : ComponentActivity() {
             .build()
     }
 
-    private suspend fun initZego(user: com.google.firebase.auth.FirebaseUser) {
-        CallService.initForUser(
-            application = application,
-            user = user,
-            isDebugBuild = BuildConfig.DEBUG,
-            appId = BuildConfig.ZEGO_APP_ID,
-            debugAppSign = BuildConfig.ZEGO_APP_SIGN,
-            tokenEndpoint = BuildConfig.ZEGO_TOKEN_ENDPOINT
-        )
-    }
-
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         extractNotificationTarget(intent)?.let { pendingNotificationTarget = it }
+        if (intent.getStringExtra(CallForegroundService.EXTRA_CALL_ACTION) == CallForegroundService.EXTRA_CALL_ACTION_ACCEPT) {
+            pendingAcceptCallAction = true
+        }
     }
 
     private fun extractNotificationTarget(intent: Intent?): Pair<String, String>? {
@@ -328,6 +389,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        CallService.unInit()
+        CallService.cleanupResources()
     }
 }

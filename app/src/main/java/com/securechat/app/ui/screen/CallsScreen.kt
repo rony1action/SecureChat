@@ -14,10 +14,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CallMade
 import androidx.compose.material.icons.automirrored.filled.CallReceived
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -59,6 +61,11 @@ fun CallsScreen(bottomContentPadding: Dp = 0.dp) {
             if (currentUserId.isNotBlank()) repository.getCachedUserProfile(currentUserId) else null
         )
     }
+    var directoryUsers by remember(currentUserId) {
+        mutableStateOf(repository.getCachedDirectoryUsers().orEmpty())
+    }
+    var showNewCallPicker by rememberSaveable { mutableStateOf(false) }
+    var contactSearchQuery by rememberSaveable { mutableStateOf("") }
     val peerProfiles = remember(currentUserId) { mutableStateMapOf<String, UserProfile>() }
 
     var pendingTargetId by remember { mutableStateOf("") }
@@ -72,6 +79,21 @@ fun CallsScreen(bottomContentPadding: Dp = 0.dp) {
     LaunchedEffect(currentUserId) {
         if (currentUserId.isNotBlank()) {
             repository.getUserProfile(currentUserId).collectLatest { viewerProfile = it }
+        }
+    }
+
+    LaunchedEffect(currentUserId) {
+        if (currentUserId.isNotBlank()) {
+            repository.observeDirectoryUsers()
+                .catch {}
+                .collectLatest { users ->
+                    directoryUsers = users.filter { it.uid != currentUserId }
+                    users.forEach { profile ->
+                        if (profile.uid != currentUserId) {
+                            peerProfiles[profile.uid] = profile
+                        }
+                    }
+                }
         }
     }
 
@@ -119,21 +141,15 @@ fun CallsScreen(bottomContentPadding: Dp = 0.dp) {
     }
 
     fun startCall(targetId: String, targetName: String, isVideoCall: Boolean) {
-        if (!CallService.isCallServiceReady()) {
-            scope.launch { snackbarHostState.showSnackbar(callUnavailableText) }
-            return
-        }
-        val activity = context.findActivityFromCalls()
-        CallService.startCallInvitation(
-            activity = activity,
+        CallService.startOutgoingCall(
+            context = context,
             targetUserId = targetId,
             targetUserName = targetName,
             isVideoCall = isVideoCall,
             onError = { msg ->
-                scope.launch { snackbarHostState.showSnackbar(msg ?: callFailedText) }
+                scope.launch { snackbarHostState.showSnackbar(msg.ifBlank { callFailedText }) }
             }
         )
-        scope.launch { repository.recordCall(targetId, isVideoCall) }
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -153,10 +169,6 @@ fun CallsScreen(bottomContentPadding: Dp = 0.dp) {
 
     fun requestAndStartCall(targetId: String, targetName: String, isVideoCall: Boolean) {
         if (targetId.isBlank()) return
-        if (!CallService.isCallServiceReady()) {
-            scope.launch { snackbarHostState.showSnackbar(callUnavailableText) }
-            return
-        }
         val needed = buildList {
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 add(Manifest.permission.RECORD_AUDIO)
@@ -175,6 +187,124 @@ fun CallsScreen(bottomContentPadding: Dp = 0.dp) {
         }
     }
 
+    val filteredDirectoryContacts = remember(directoryUsers, contactSearchQuery) {
+        if (contactSearchQuery.isBlank()) {
+            directoryUsers
+        } else {
+            ChatRepository.rankAndFilterUsers(directoryUsers, contactSearchQuery)
+        }
+    }
+
+    if (showNewCallPicker) {
+        AlertDialog(
+            onDismissRequest = { showNewCallPicker = false },
+            title = {
+                Text(
+                    text = stringResource(R.string.calls_pick_contact_title),
+                    style = MaterialTheme.typography.titleLarge
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    OutlinedTextField(
+                        value = contactSearchQuery,
+                        onValueChange = { contactSearchQuery = it },
+                        placeholder = { Text(stringResource(R.string.search_people_placeholder)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (filteredDirectoryContacts.isEmpty()) {
+                        Text(
+                            text = stringResource(R.string.calls_no_contacts),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 320.dp)
+                        ) {
+                            items(
+                                items = filteredDirectoryContacts,
+                                key = { it.uid }
+                            ) { user ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .sizeIn(minHeight = 56.dp)
+                                        .padding(vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    UserAvatarWithPresence(
+                                        photoUrl = user.photoURL,
+                                        email = user.email,
+                                        displayName = user.displayName,
+                                        isOnline = false,
+                                        size = 40.dp,
+                                        showPresenceDot = false
+                                    )
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = user.displayName.ifBlank { stringResource(R.string.label_unknown_user) },
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (user.email.isNotBlank()) {
+                                            Text(
+                                                text = user.email,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            showNewCallPicker = false
+                                            requestAndStartCall(user.uid, user.displayName, isVideoCall = false)
+                                        },
+                                        modifier = Modifier.size(48.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Call,
+                                            contentDescription = stringResource(R.string.cd_audio_call),
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            showNewCallPicker = false
+                                            requestAndStartCall(user.uid, user.displayName, isVideoCall = true)
+                                        },
+                                        modifier = Modifier.size(48.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Videocam,
+                                            contentDescription = stringResource(R.string.cd_video_call),
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { showNewCallPicker = false },
+                    modifier = Modifier.sizeIn(minHeight = 48.dp)
+                ) {
+                    Text(stringResource(R.string.action_close))
+                }
+            }
+        )
+    }
+
     CallsScreenContent(
         currentUserId = currentUserId,
         viewerCanSeePresence = viewerProfile?.showOnlineStatus != false,
@@ -185,6 +315,10 @@ fun CallsScreen(bottomContentPadding: Dp = 0.dp) {
         snackbarHostState = snackbarHostState,
         bottomContentPadding = bottomContentPadding,
         onRetry = { retryKey++ },
+        onNewCallClick = {
+            contactSearchQuery = ""
+            showNewCallPicker = true
+        },
         onAudioCallClick = { uid, name -> requestAndStartCall(uid, name, isVideoCall = false) },
         onVideoCallClick = { uid, name -> requestAndStartCall(uid, name, isVideoCall = true) }
     )
@@ -202,6 +336,7 @@ fun CallsScreenContent(
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     bottomContentPadding: Dp = 0.dp,
     onRetry: () -> Unit = {},
+    onNewCallClick: (() -> Unit)? = null,
     onAudioCallClick: (String, String) -> Unit = { _, _ -> },
     onVideoCallClick: (String, String) -> Unit = { _, _ -> }
 ) {
@@ -209,6 +344,21 @@ fun CallsScreenContent(
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(snackbarHostState) },
+        floatingActionButton = {
+            if (onNewCallClick != null) {
+                FloatingActionButton(
+                    onClick = onNewCallClick,
+                    modifier = Modifier.padding(bottom = bottomContentPadding),
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Call,
+                        contentDescription = stringResource(R.string.calls_new_call)
+                    )
+                }
+            }
+        },
         topBar = {
             Surface(color = MaterialTheme.colorScheme.surface) {
                 Column {

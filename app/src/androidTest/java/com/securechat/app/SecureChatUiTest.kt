@@ -19,7 +19,11 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.google.firebase.Timestamp
@@ -27,6 +31,8 @@ import com.securechat.app.data.model.CallRecord
 import com.securechat.app.data.model.Message
 import com.securechat.app.data.model.MessageReaction
 import com.securechat.app.data.model.UserProfile
+import com.securechat.app.service.CallService
+import com.securechat.app.ui.screen.CallOverlayContent
 import com.securechat.app.ui.screen.CallsScreenContent
 import com.securechat.app.ui.screen.ChatWindowContent
 import com.securechat.app.ui.screen.HomeScreenScaffold
@@ -113,6 +119,9 @@ class SecureChatUiTest {
         }
 
         composeRule.onNodeWithContentDescription("Toggle emoji panel").performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000) {
+            composeRule.onAllNodesWithText("😀").fetchSemanticsNodes().isNotEmpty()
+        }
         composeRule.onNodeWithText("😀").performClick()
         composeRule.onNodeWithContentDescription("Send message").performClick()
         composeRule.onNodeWithContentDescription("Send message").performClick()
@@ -300,12 +309,18 @@ class SecureChatUiTest {
 
         composeRule.onNodeWithText("End-to-End Encryption").assertDoesNotExist()
         composeRule.onNodeWithText("End-to-end encrypted").assertDoesNotExist()
-        composeRule.onNodeWithText("Recovery code").performClick()
+        composeRule.onNodeWithText("Recovery code").performScrollTo().performClick()
         composeRule.onNodeWithText("Your recovery code").assertIsDisplayed()
         composeRule.onNodeWithText(sampleRecoveryCode).assertIsDisplayed()
         composeRule.onNodeWithText("Close").performClick()
 
-        composeRule.onNodeWithText("Log out").performClick()
+        composeRule.onNodeWithText("Log out").performScrollTo().performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000) {
+            runCatching {
+                composeRule.onNodeWithText("Log out of SecureChat?").assertIsDisplayed()
+                true
+            }.getOrDefault(false)
+        }
         composeRule.onNodeWithText("Log out of SecureChat?").assertIsDisplayed()
     }
 
@@ -630,6 +645,7 @@ class SecureChatUiTest {
     fun callsScreenShowsCallHistoryAndRedialButtons() {
         var audioCalls = 0
         var videoCalls = 0
+        var newCallClicks = 0
         val record = CallRecord(
             id = "call_1",
             participants = listOf("uid_alice", "uid_bob"),
@@ -651,6 +667,7 @@ class SecureChatUiTest {
                     peerProfiles = peers,
                     isLoading = false,
                     hasError = false,
+                    onNewCallClick = { newCallClicks++ },
                     onAudioCallClick = { _, _ -> audioCalls++ },
                     onVideoCallClick = { _, _ -> videoCalls++ }
                 )
@@ -660,7 +677,243 @@ class SecureChatUiTest {
         composeRule.onNodeWithText("Bob").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("Audio call").assertIsDisplayed().performClick()
         composeRule.onNodeWithContentDescription("Video call").assertIsDisplayed().performClick()
+        composeRule.onNodeWithContentDescription("New call").assertIsDisplayed().performClick()
         assertEquals(1, audioCalls)
         assertEquals(1, videoCalls)
+        assertEquals(1, newCallClicks)
+    }
+
+    @Test
+    fun settingsAllowsSwitchingToRestoreModeAndShowsSyncWarningAndTurnRelaySetup() {
+        val sampleRecoveryCode = "A1B2-C3D4-E5F6-G7H8-J9K0-M1N2-P3Q4-R5S6"
+        composeRule.setContent {
+            SecureChatTheme(forcedSelection = ThemeSelection.LIGHT) {
+                var showRecovery by remember { mutableStateOf(false) }
+                var forceRestore by remember { mutableStateOf(false) }
+                var showTurnDialog by remember { mutableStateOf(false) }
+                SettingsScreenContent(
+                    displayName = "Alice",
+                    email = "alice@example.com",
+                    photoUrl = null,
+                    showOnline = true,
+                    themeSelection = ThemeSelection.LIGHT,
+                    onThemeSelect = {},
+                    onToggleOnlineStatus = {},
+                    recoveryCode = sampleRecoveryCode,
+                    needsRecoveryRestore = false,
+                    backupSyncError = "permission_denied",
+                    showRecoveryDialog = showRecovery,
+                    onShowRecoveryDialogChange = { showRecovery = it },
+                    forceRestoreMode = forceRestore,
+                    onForceRestoreModeChange = { forceRestore = it },
+                    hasCustomTurnRelay = false,
+                    showTurnRelayDialog = showTurnDialog,
+                    onShowTurnRelayDialogChange = { showTurnDialog = it },
+                    showLogoutDialog = false,
+                    onShowLogoutDialogChange = {},
+                    onBackClick = {},
+                    onLogoutConfirm = {}
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Backup blocked by Firestore rules — publish firestore.rules").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("TURN relay (optional)").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Unrestricted background running").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("TURN relay (optional)").performScrollTo().performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000) {
+            runCatching {
+                composeRule.onNodeWithText("Optional TURN relay").assertIsDisplayed()
+                true
+            }.getOrDefault(false)
+        }
+        composeRule.onNodeWithText("Optional TURN relay").assertIsDisplayed()
+        composeRule.onNodeWithText("Cancel").performClick()
+        composeRule.onNodeWithText("Recovery code").performScrollTo().performClick()
+        composeRule.onNodeWithText("Restore using another code").performClick()
+        composeRule.onNodeWithText("Restore key backup").assertIsDisplayed()
+    }
+
+    @Test
+    fun callOverlayDisplaysIncomingAndConnectedControlsCorrectly() {
+        var accepted = false
+        var declined = false
+        var mutedToggled = false
+        var cameraToggled = false
+        var cameraSwitched = false
+        var ended = false
+
+        composeRule.setContent {
+            SecureChatTheme(forcedSelection = ThemeSelection.DARK) {
+                var state by remember {
+                    mutableStateOf(
+                        CallService.ActiveCallState(
+                            callId = "call_ui_1",
+                            peerId = "uid_bob",
+                            peerName = "Bob",
+                            isVideoCall = true,
+                            isOutgoing = false,
+                            phase = CallService.CallPhase.RINGING_INCOMING
+                        )
+                    )
+                }
+                CallOverlayContent(
+                    callState = state,
+                    hasRemoteVideo = false,
+                    onAccept = {
+                        accepted = true
+                        state = state.copy(
+                            phase = CallService.CallPhase.CONNECTED,
+                            connectedAtMillis = System.currentTimeMillis(),
+                            isCameraEnabled = true
+                        )
+                    },
+                    onDecline = { declined = true },
+                    onEnd = { ended = true },
+                    onToggleMute = { mutedToggled = true },
+                    onToggleSpeaker = {},
+                    onToggleCamera = { cameraToggled = true },
+                    onSwitchCamera = { cameraSwitched = true }
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("Bob").assertIsDisplayed()
+        composeRule.onNodeWithText("Incoming video call").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Decline").performClick()
+        assertTrue(declined)
+
+        composeRule.onNodeWithContentDescription("Accept").performClick()
+        assertTrue(accepted)
+
+        composeRule.onNodeWithText("Waiting for peer video…").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Mute microphone").performClick()
+        assertTrue(mutedToggled)
+        composeRule.onNodeWithContentDescription("Toggle camera").performClick()
+        assertTrue(cameraToggled)
+        composeRule.onNodeWithContentDescription("Switch camera").performClick()
+        assertTrue(cameraSwitched)
+        composeRule.onNodeWithContentDescription("End call").performClick()
+        assertTrue(ended)
+    }
+
+    @Test
+    fun swipeToReplyWorksDirectionallyForOwnAndOtherMessages() {
+        composeRule.setContent {
+            SecureChatTheme(forcedSelection = ThemeSelection.LIGHT) {
+                var text by remember { mutableStateOf("") }
+                var replyTarget by remember { mutableStateOf<Message?>(null) }
+                var messages by remember {
+                    mutableStateOf(
+                        listOf(
+                            Message(
+                                id = "msg_mine",
+                                text = "Mine message",
+                                senderId = "uid_alice",
+                                timestamp = Timestamp(Date(1_700_000_000_000L)),
+                                status = "sent"
+                            ),
+                            Message(
+                                id = "msg_other",
+                                text = "Bob message",
+                                senderId = "uid_bob",
+                                timestamp = Timestamp(Date(1_700_000_060_000L)),
+                                status = "sent"
+                            )
+                        )
+                    )
+                }
+                val snackbarHostState = remember { SnackbarHostState() }
+
+                ChatWindowContent(
+                    chatId = "chat_reply",
+                    otherUserId = "uid_bob",
+                    currentUserId = "uid_alice",
+                    otherUser = UserProfile(uid = "uid_bob", displayName = "Bob", status = "online"),
+                    isOtherTyping = false,
+                    messages = messages,
+                    pendingMessages = emptyList(),
+                    isLoadingMessages = false,
+                    messagesError = false,
+                    text = text,
+                    onTextChange = { text = it },
+                    selectedImageModel = null,
+                    onRemoveImage = {},
+                    replyTarget = replyTarget,
+                    onReplyTargetChange = { replyTarget = it },
+                    showEmojiPicker = false,
+                    onShowEmojiPickerChange = {},
+                    viewingImage = null,
+                    onViewingImageChange = {},
+                    isSending = false,
+                    isCompressingImage = false,
+                    snackbarHostState = snackbarHostState,
+                    onBackClick = {},
+                    onRetryLoadMessages = {},
+                    onPickImageClick = {},
+                    onSendMessage = {
+                        val trimmed = text.trim()
+                        val target = replyTarget
+                        if (trimmed.isNotEmpty()) {
+                            messages = messages + Message(
+                                id = "msg_reply_new",
+                                text = trimmed,
+                                senderId = "uid_alice",
+                                timestamp = Timestamp(Date(1_700_000_120_000L)),
+                                status = "sent",
+                                replyToMessageId = target?.id,
+                                replyToSenderId = target?.senderId,
+                                replyToText = target?.text
+                            )
+                            text = ""
+                            replyTarget = null
+                        }
+                    },
+                    onRetryFailedMessage = {}
+                )
+            }
+        }
+
+        // Wrong directions must NOT activate reply
+        composeRule.onNodeWithText("Mine message").performTouchInput {
+            swipeRight(startX = left + 8f, endX = right - 8f)
+        }
+        composeRule.onAllNodesWithText("Reply to You").assertCountEquals(0)
+
+        composeRule.onNodeWithText("Bob message").performTouchInput {
+            swipeLeft(startX = right - 8f, endX = left + 8f)
+        }
+        composeRule.onAllNodesWithText("Reply to Bob").assertCountEquals(0)
+
+        // Own message swipes right-to-left -> selects reply
+        composeRule.onNodeWithText("Mine message").performTouchInput {
+            swipeLeft(startX = right - 8f, endX = left - 180f)
+        }
+        composeRule.waitUntil(timeoutMillis = 3_000) {
+            composeRule.onAllNodesWithText("Reply to You").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Reply to You").assertIsDisplayed()
+
+        // Cancel reply clears banner
+        composeRule.onNodeWithContentDescription("Cancel reply").performClick()
+        composeRule.waitUntil(timeoutMillis = 3_000) {
+            composeRule.onAllNodesWithText("Reply to You").fetchSemanticsNodes().isEmpty()
+        }
+
+        // Other user message swipes left-to-right -> selects reply and sends quoted reply
+        composeRule.onNodeWithText("Bob message").performTouchInput {
+            swipeRight(startX = left + 8f, endX = right + 180f)
+        }
+        composeRule.waitUntil(timeoutMillis = 3_000) {
+            composeRule.onAllNodesWithText("Reply to Bob").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithContentDescription("Message").performTextInput("Thanks Bob")
+        composeRule.onNodeWithContentDescription("Send message").performClick()
+
+        composeRule.waitUntil(timeoutMillis = 3_000) {
+            composeRule.onAllNodesWithText("Thanks Bob").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Thanks Bob").assertIsDisplayed()
+        composeRule.onAllNodesWithText("Reply to Bob").assertCountEquals(0)
     }
 }

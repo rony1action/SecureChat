@@ -243,7 +243,7 @@ describe('SecureChat Firestore Security Rules', () => {
     await assertFails(getDoc(doc(bobDb, 'users', 'alice', 'private', 'fcm')));
     await assertFails(setDoc(doc(charlieDb, 'users', 'alice', 'private', 'fcm'), { token: 'bad' }));
 
-    // Participants can create and read their own call records; non-participants and spoofing are denied
+    // Participants can create and read their own WebRTC call signaling records; non-participants and spoofing are denied
     await assertSucceeds(
       setDoc(doc(aliceDb, 'calls', 'call_1'), {
         id: 'call_1',
@@ -251,13 +251,33 @@ describe('SecureChat Firestore Security Rules', () => {
         callerId: 'alice',
         calleeId: 'bob',
         type: 'video',
-        status: 'initiated'
+        status: 'ringing',
+        offer: { type: 'offer', sdp: 'v=0...' }
       })
     );
     await assertSucceeds(
       getDocs(query(collection(bobDb, 'calls'), where('participants', 'array-contains', 'bob')))
     );
+    await assertSucceeds(
+      updateDoc(doc(bobDb, 'calls', 'call_1'), {
+        status: 'answered',
+        answer: { type: 'answer', sdp: 'v=0...' }
+      })
+    );
+    await assertSucceeds(
+      setDoc(doc(aliceDb, 'calls', 'call_1', 'callerCandidates', 'c1'), { sdp: 'cand_a' })
+    );
+    await assertSucceeds(
+      setDoc(doc(bobDb, 'calls', 'call_1', 'calleeCandidates', 'c2'), { sdp: 'cand_b' })
+    );
+    await assertSucceeds(getDocs(collection(bobDb, 'calls', 'call_1', 'callerCandidates')));
+    await assertSucceeds(getDocs(collection(aliceDb, 'calls', 'call_1', 'calleeCandidates')));
+
+    // Spoofing caller/callee candidates, altering participants, and non-participant access are denied
+    await assertFails(setDoc(doc(bobDb, 'calls', 'call_1', 'callerCandidates', 'c_bad'), { sdp: 'bad' }));
+    await assertFails(setDoc(doc(aliceDb, 'calls', 'call_1', 'calleeCandidates', 'c_bad'), { sdp: 'bad' }));
     await assertFails(getDoc(doc(charlieDb, 'calls', 'call_1')));
+    await assertFails(getDocs(collection(charlieDb, 'calls', 'call_1', 'callerCandidates')));
     await assertFails(
       setDoc(doc(bobDb, 'calls', 'call_spoof'), {
         participants: ['alice', 'bob'],
@@ -265,6 +285,7 @@ describe('SecureChat Firestore Security Rules', () => {
         calleeId: 'bob'
       })
     );
-    await assertFails(updateDoc(doc(aliceDb, 'calls', 'call_1'), { status: 'completed' }));
+    await assertFails(updateDoc(doc(bobDb, 'calls', 'call_1'), { participants: ['alice', 'charlie'] }));
+    await assertFails(updateDoc(doc(bobDb, 'calls', 'call_1'), { callerId: 'bob' }));
   });
 });

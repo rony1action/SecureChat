@@ -86,6 +86,7 @@ import com.securechat.app.data.model.Message
 import com.securechat.app.data.model.MessageReaction
 import com.securechat.app.data.model.UserProfile
 import com.securechat.app.data.repository.ChatRepository
+import com.securechat.app.service.CallForegroundService
 import com.securechat.app.service.CallService
 import com.securechat.app.ui.components.AnimatedFeelingEmoji
 import com.securechat.app.ui.components.EmptyState
@@ -168,6 +169,7 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
 
     var text by rememberSaveable(chatId) { mutableStateOf("") }
     var selectedImageBase64 by remember { mutableStateOf<String?>(null) }
+    var replyTargetMessage by remember(chatId) { mutableStateOf<Message?>(null) }
     var showEmojiPicker by rememberSaveable(chatId) { mutableStateOf(false) }
     var viewingImage by remember { mutableStateOf<String?>(null) }
 
@@ -182,6 +184,11 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
 
     val currentUser = repository.getCurrentUser()
     val currentUserId = currentUser?.uid ?: ""
+
+    DisposableEffect(chatId) {
+        CallForegroundService.setActiveChatId(chatId)
+        onDispose { CallForegroundService.setActiveChatId(null) }
+    }
     var myUserProfile by remember(currentUserId) {
         mutableStateOf(
             if (currentUserId.isNotEmpty()) repository.getCachedUserProfile(currentUserId) else null
@@ -197,22 +204,16 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
 
     var pendingVideoCall by remember { mutableStateOf(false) }
 
-    fun initiateZegoCall(isVideoCall: Boolean) {
-        if (!CallService.isCallServiceReady()) {
-            scope.launch { snackbarHostState.showSnackbar(callUnavailableText) }
-            return
-        }
-        val activity = context.findActivity()
-        CallService.startCallInvitation(
-            activity = activity,
+    fun initiateWebRtcCall(isVideoCall: Boolean) {
+        CallService.startOutgoingCall(
+            context = context,
             targetUserId = otherUserId,
             targetUserName = otherUser?.displayName.orEmpty(),
             isVideoCall = isVideoCall,
             onError = { msg ->
-                scope.launch { snackbarHostState.showSnackbar(msg ?: callFailedText) }
+                scope.launch { snackbarHostState.showSnackbar(msg.ifBlank { callFailedText }) }
             }
         )
-        scope.launch { repository.recordCall(otherUserId, isVideoCall) }
     }
 
     val callPermissionLauncher = rememberLauncherForActivityResult(
@@ -224,7 +225,7 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
             grants[Manifest.permission.CAMERA] == true ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         if (micGranted && camGranted) {
-            initiateZegoCall(pendingVideoCall)
+            initiateWebRtcCall(pendingVideoCall)
         } else {
             scope.launch { snackbarHostState.showSnackbar(callPermissionText) }
         }
@@ -232,10 +233,6 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
 
     fun requestAndStartCall(isVideoCall: Boolean) {
         if (otherUserId.isBlank()) return
-        if (!CallService.isCallServiceReady()) {
-            scope.launch { snackbarHostState.showSnackbar(callUnavailableText) }
-            return
-        }
         val needed = buildList {
             if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                 add(Manifest.permission.RECORD_AUDIO)
@@ -245,7 +242,7 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
             }
         }
         if (needed.isEmpty()) {
-            initiateZegoCall(isVideoCall)
+            initiateWebRtcCall(isVideoCall)
         } else {
             pendingVideoCall = isVideoCall
             callPermissionLauncher.launch(needed.toTypedArray())
@@ -347,16 +344,32 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
             }
     }
 
-    fun sendDraft(draftText: String, draftImage: String?, existingLocalId: String? = null) {
+    fun sendDraft(
+        draftText: String,
+        draftImage: String?,
+        existingLocalId: String? = null,
+        replyTarget: Message? = null
+    ) {
         if (!sendGate.compareAndSet(false, true)) return
         val localId = existingLocalId ?: repository.newMessageId(activeChatId)
+        val replySnippet = replyTarget?.let { target ->
+            when {
+                target.isDecryptionFailed -> ""
+                target.text.isNotBlank() -> target.text.trim().take(240)
+                else -> ""
+            }
+        }
         val pendingMsg = Message(
             id = localId,
             text = draftText,
             senderId = currentUserId,
             timestamp = Timestamp.now(),
             status = "sending",
-            imageUrl = draftImage
+            imageUrl = draftImage,
+            replyToMessageId = replyTarget?.id?.takeIf { it.isNotBlank() },
+            replyToSenderId = replyTarget?.senderId?.takeIf { it.isNotBlank() },
+            replyToText = replySnippet?.takeIf { it.isNotBlank() },
+            replyToHasImage = (replyTarget?.imageUrl != null)
         )
 
         pendingMessages = if (existingLocalId != null) {
@@ -379,7 +392,8 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
                     otherUserIdHint = otherUserId,
                     text = draftText,
                     imageUrl = draftImage,
-                    messageId = localId
+                    messageId = localId,
+                    replyToMessage = replyTarget
                 )
                 if (activeChatId != createdOrExistingId) {
                     activeChatId = createdOrExistingId
@@ -423,6 +437,8 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
         onTextChange = { text = it },
         selectedImageModel = selectedImageBase64,
         onRemoveImage = { selectedImageBase64 = null },
+        replyTarget = replyTargetMessage,
+        onReplyTargetChange = { replyTargetMessage = it },
         showEmojiPicker = showEmojiPicker,
         onShowEmojiPickerChange = { showEmojiPicker = it },
         viewingImage = viewingImage,
@@ -438,16 +454,26 @@ fun ChatWindowScreen(chatId: String, otherUserId: String, onBackClick: () -> Uni
         onSendMessage = {
             val trimmed = text.trim()
             val imageDraft = selectedImageBase64
+            val replyDraft = replyTargetMessage
             if ((trimmed.isNotEmpty() || imageDraft != null) && !isSending && !isCompressingImage) {
                 text = ""
                 selectedImageBase64 = null
+                replyTargetMessage = null
                 showEmojiPicker = false
-                sendDraft(trimmed, imageDraft)
+                sendDraft(trimmed, imageDraft, replyTarget = replyDraft)
             }
         },
         onRetryFailedMessage = { entry ->
             if (entry.localId != null) {
-                sendDraft(entry.message.text, entry.message.imageUrl, entry.localId)
+                val retryReply = entry.message.replyToMessageId?.let { targetId ->
+                    Message(
+                        id = targetId,
+                        text = entry.message.replyToText.orEmpty(),
+                        senderId = entry.message.replyToSenderId.orEmpty(),
+                        imageUrl = if (entry.message.replyToHasImage) "image" else null
+                    )
+                }
+                sendDraft(entry.message.text, entry.message.imageUrl, entry.localId, replyTarget = retryReply)
             }
         },
         onToggleReaction = { message, reaction ->
@@ -486,6 +512,8 @@ internal fun ChatWindowContent(
     onTextChange: (String) -> Unit,
     selectedImageModel: Any?,
     onRemoveImage: () -> Unit,
+    replyTarget: Message? = null,
+    onReplyTargetChange: (Message?) -> Unit = {},
     showEmojiPicker: Boolean,
     onShowEmojiPickerChange: (Boolean) -> Unit,
     viewingImage: String?,
@@ -750,6 +778,11 @@ internal fun ChatWindowContent(
             },
             bottomBar = {
                 if (viewingImage == null) {
+                    val replyAuthorName = when (replyTarget?.senderId) {
+                        null, "" -> ""
+                        currentUserId -> stringResource(R.string.reply_sender_you)
+                        else -> otherDisplayName
+                    }
                     Column(
                         modifier = Modifier
                             .background(if (colors.isDark) colors.telegramHeader else MaterialTheme.colorScheme.surface)
@@ -761,6 +794,9 @@ internal fun ChatWindowContent(
                             onTextChange = onTextChange,
                             selectedImageModel = selectedImageModel,
                             onRemoveImage = onRemoveImage,
+                            replyTarget = replyTarget,
+                            replyAuthorName = replyAuthorName,
+                            onClearReply = { onReplyTargetChange(null) },
                             showEmojiPicker = showEmojiPicker,
                             onToggleEmojiPicker = {
                                 if (!showEmojiPicker) {
@@ -940,6 +976,20 @@ internal fun ChatWindowContent(
                                             onSelectReaction = { reaction ->
                                                 onToggleReaction(item.message, reaction)
                                                 activeReactionMessageId = null
+                                            },
+                                            onReplySwipe = {
+                                                activeReactionMessageId = null
+                                                onReplyTargetChange(item.message)
+                                            },
+                                            onReplyQuoteClick = { quotedId ->
+                                                val targetIdx = timelineItems.indexOfFirst {
+                                                    (it as? ChatTimelineItem.MessageEntry)?.message?.id == quotedId
+                                                }
+                                                if (targetIdx >= 0) {
+                                                    scope.launch {
+                                                        listState.animateScrollToItem(targetIdx)
+                                                    }
+                                                }
                                             },
                                             onImageClick = {
                                                 activeReactionMessageId = null

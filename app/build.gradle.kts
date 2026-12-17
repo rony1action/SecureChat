@@ -1,32 +1,8 @@
-import java.util.Properties
-
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.google.services)
 }
-
-val localProps = Properties().apply {
-    val file = rootProject.file("local.properties")
-    if (file.exists()) {
-        file.inputStream().use { load(it) }
-    }
-}
-
-fun configValue(propKey: String, envKey: String, default: String = ""): String {
-    val raw = (project.findProperty(propKey) as? String)
-        ?: System.getenv(envKey)
-        ?: localProps.getProperty(propKey)
-        ?: default
-    return raw.trim()
-}
-
-fun escapeBuildConfigString(value: String): String =
-    value.replace("\\", "\\\\").replace("\"", "\\\"")
-
-val zegoAppId = configValue("zego.appId", "ZEGO_APP_ID", "0").toLongOrNull() ?: 0L
-val zegoDebugAppSign = escapeBuildConfigString(configValue("zego.appSign", "ZEGO_APP_SIGN", ""))
-val zegoTokenEndpoint = escapeBuildConfigString(configValue("zego.tokenEndpoint", "ZEGO_TOKEN_ENDPOINT", ""))
 
 android {
     namespace = "com.securechat.app"
@@ -43,16 +19,7 @@ android {
     }
 
     buildTypes {
-        debug {
-            buildConfigField("long", "ZEGO_APP_ID", "${zegoAppId}L")
-            buildConfigField("String", "ZEGO_APP_SIGN", "\"$zegoDebugAppSign\"")
-            buildConfigField("String", "ZEGO_TOKEN_ENDPOINT", "\"$zegoTokenEndpoint\"")
-        }
         release {
-            // Release builds authenticate Zego via short-lived tokens only; never embed AppSign.
-            buildConfigField("long", "ZEGO_APP_ID", "${zegoAppId}L")
-            buildConfigField("String", "ZEGO_APP_SIGN", "\"\"")
-            buildConfigField("String", "ZEGO_TOKEN_ENDPOINT", "\"$zegoTokenEndpoint\"")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -68,7 +35,6 @@ android {
 
     buildFeatures {
         compose = true
-        buildConfig = true
     }
 }
 
@@ -91,7 +57,7 @@ dependencies {
     implementation(libs.firebase.messaging)
     implementation(libs.google.auth)
 
-    implementation(libs.zego.uikit)
+    implementation(libs.stream.webrtc)
 
     implementation(libs.navigation.compose)
     implementation(libs.coil.compose)

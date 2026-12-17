@@ -154,4 +154,28 @@ class ChatRepositoryLogicTest {
         assertEquals("uid_alice", call.callerId)
         assertEquals("video", call.type)
     }
+
+    @Test
+    fun parseMessageFromFieldsParsesEncryptedAndPlainReplyMetadata() {
+        val msg = ChatRepository.parseMessageFromFields(
+            id = "msg_reply_1",
+            data = mapOf(
+                "id" to "msg_reply_1",
+                "text" to "Sounds good!",
+                "senderId" to "uid_alice",
+                "timestamp" to 1_700_000_000_000L,
+                "status" to "sent",
+                "replyToMessageId" to "msg_orig_1",
+                "replyToSenderId" to "uid_bob",
+                "replyToText" to "e2ee:v1:iv_part:reply_cipher",
+                "replyToHasImage" to true
+            )
+        )
+        assertNotNull(msg)
+        assertEquals("msg_orig_1", msg!!.replyToMessageId)
+        assertEquals("uid_bob", msg.replyToSenderId)
+        assertEquals("e2ee:v1:iv_part:reply_cipher", msg.replyToText)
+        assertEquals(true, msg.replyToHasImage)
+        assertEquals(true, msg.isEncrypted)
+    }
 }

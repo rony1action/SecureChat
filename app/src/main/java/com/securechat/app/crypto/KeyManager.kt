@@ -40,6 +40,7 @@ object KeyManager {
     private const val PREF_PRIV_IV_PREFIX = "priv_iv_"
     private const val PREF_HIST_CT_PREFIX = "hist_ct_"
     private const val PREF_HIST_IV_PREFIX = "hist_iv_"
+    private const val PREF_HIST_PUB_PREFIX = "hist_pub_"
     private const val PREF_ROTATED_V2_PREFIX = "rot_v2_"
     private const val PREF_RECOVERY_CT_PREFIX = "rec_ct_"
     private const val PREF_RECOVERY_IV_PREFIX = "rec_iv_"
@@ -191,37 +192,84 @@ object KeyManager {
         }
     }
 
+    suspend fun wrapAllLocalKeysWithRecoveryCode(uid: String, recoveryCode: String): Map<String, String> =
+        withContext(Dispatchers.IO) {
+            if (uid.isBlank()) return@withContext emptyMap()
+            val formatted = E2eeCrypto.formatRecoveryCode(recoveryCode) ?: return@withContext emptyMap()
+            val ctx = appContext ?: return@withContext emptyMap()
+            keyMutex.withLock {
+                val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val pairs = collectAllLocalKeyPairsLocked(prefs, uid)
+                pairs.mapValues { (_, pair) ->
+                    E2eeCrypto.wrapKeyPairWithRecoveryCode(pair, uid, formatted)
+                }
+            }
+        }
+
+    suspend fun getAllCandidatePrivateKeys(uid: String): List<PrivateKey> = withContext(Dispatchers.IO) {
+        if (uid.isBlank()) return@withContext emptyList()
+        val ctx = appContext ?: return@withContext emptyList()
+        keyMutex.withLock {
+            val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            collectAllLocalKeyPairsLocked(prefs, uid).values.map { it.private }.distinct()
+        }
+    }
+
     suspend fun restoreIdentityFromRecoveryCode(
         uid: String,
         remotePublicKeyB64: String,
         remoteVaultPayload: String,
-        recoveryCode: String
+        recoveryCode: String,
+        remoteBackups: Map<String, String> = emptyMap()
     ): Boolean = withContext(Dispatchers.IO) {
-        if (uid.isBlank() || remotePublicKeyB64.isBlank() || remoteVaultPayload.isBlank()) {
-            return@withContext false
-        }
+        if (uid.isBlank()) return@withContext false
         val formattedCode = E2eeCrypto.formatRecoveryCode(recoveryCode) ?: return@withContext false
-        val recovered = E2eeCrypto.unwrapKeyPairWithRecoveryCode(
-            publicKeyB64 = remotePublicKeyB64,
-            vaultPayload = remoteVaultPayload,
-            uid = uid,
-            recoveryCode = formattedCode
-        ) ?: return@withContext false
+
+        val candidateMap = LinkedHashMap<String, String>()
+        if (remotePublicKeyB64.isNotBlank() && remoteVaultPayload.isNotBlank()) {
+            candidateMap[remotePublicKeyB64] = remoteVaultPayload
+        }
+        remoteBackups.forEach { (pub, payload) ->
+            if (pub.isNotBlank() && payload.isNotBlank() && !candidateMap.containsKey(pub)) {
+                candidateMap[pub] = payload
+            }
+        }
+        if (candidateMap.isEmpty()) return@withContext false
+
+        val recoveredMap = LinkedHashMap<String, KeyPair>()
+        for ((pubB64, payload) in candidateMap) {
+            val pair = E2eeCrypto.unwrapKeyPairWithRecoveryCode(
+                publicKeyB64 = pubB64,
+                vaultPayload = payload,
+                uid = uid,
+                recoveryCode = formattedCode
+            )
+            if (pair != null) {
+                recoveredMap[pubB64] = pair
+            }
+        }
+        val activePub = when {
+            remotePublicKeyB64.isNotBlank() && recoveredMap.containsKey(remotePublicKeyB64) -> remotePublicKeyB64
+            else -> recoveredMap.keys.lastOrNull() ?: return@withContext false
+        }
+        val activePair = recoveredMap[activePub] ?: return@withContext false
 
         val ctx = appContext ?: return@withContext false
         keyMutex.withLock {
             val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            saveWrappedKeyPair(prefs, uid, recovered)
-            saveHistoricalKey(prefs, uid, remotePublicKeyB64, recovered.private)
+            saveWrappedKeyPair(prefs, uid, activePair)
+            recoveredMap.forEach { (pubB64, pair) ->
+                saveHistoricalKey(prefs, uid, pubB64, pair.private)
+                privateKeyByPubCache["$uid|$pubB64"] = pair.private
+            }
             saveRecoveryCodeLocked(prefs, uid, formattedCode)
             prefs.edit()
                 .putBoolean("$PREF_ROTATED_V2_PREFIX$uid", true)
                 .putBoolean("$PREF_NEEDS_RESTORE_PREFIX$uid", false)
                 .apply()
 
-            identityCache[uid] = recovered
-            publicKeyB64Cache[uid] = remotePublicKeyB64
-            privateKeyByPubCache["$uid|$remotePublicKeyB64"] = recovered.private
+            identityCache[uid] = activePair
+            publicKeyB64Cache[uid] = activePub
             invalidateDerivedKeyCache(uid)
             true
         }
@@ -383,7 +431,13 @@ object KeyManager {
         val keyHash = shortKeyHash(pubB64)
         val ctKey = "$PREF_HIST_CT_PREFIX${uid}_$keyHash"
         val ivKey = "$PREF_HIST_IV_PREFIX${uid}_$keyHash"
-        if (prefs.contains(ctKey) && prefs.contains(ivKey)) return
+        val pubKeyPref = "$PREF_HIST_PUB_PREFIX${uid}_$keyHash"
+        if (prefs.contains(ctKey) && prefs.contains(ivKey)) {
+            if (!prefs.contains(pubKeyPref)) {
+                prefs.edit().putString(pubKeyPref, pubB64).apply()
+            }
+            return
+        }
 
         encryptWithMasterKeyRetry { masterKey ->
             val privBytes = E2eeCrypto.encodePrivateKey(privateKey)
@@ -395,8 +449,55 @@ object KeyManager {
             prefs.edit()
                 .putString(ctKey, Base64.encodeToString(encryptedPriv, Base64.NO_WRAP))
                 .putString(ivKey, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+                .putString(pubKeyPref, pubB64)
                 .apply()
         }
+    }
+
+    private fun collectAllLocalKeyPairsLocked(
+        prefs: SharedPreferences,
+        uid: String
+    ): Map<String, KeyPair> {
+        val result = LinkedHashMap<String, KeyPair>()
+        loadStoredKeyPair(prefs, uid)?.let { active ->
+            val pubB64 = E2eeCrypto.encodePublicKey(active.public)
+            result[pubB64] = active
+        }
+        val histPubPrefix = "$PREF_HIST_PUB_PREFIX${uid}_"
+        val histCtPrefix = "$PREF_HIST_CT_PREFIX${uid}_"
+        val allEntries = prefs.all
+        allEntries.forEach { (key, value) ->
+            if (key.startsWith(histPubPrefix)) {
+                val pubB64 = value as? String ?: return@forEach
+                if (!result.containsKey(pubB64)) {
+                    val pubKey = E2eeCrypto.decodePublicKey(pubB64) ?: return@forEach
+                    val privKey = loadHistoricalKey(prefs, uid, pubB64) ?: return@forEach
+                    result[pubB64] = KeyPair(pubKey, privKey)
+                }
+            }
+        }
+        // Also ensure in-memory cached historical keys are included if present
+        privateKeyByPubCache.forEach { (compositeKey, privKey) ->
+            if (compositeKey.startsWith("$uid|")) {
+                val pubB64 = compositeKey.removePrefix("$uid|")
+                if (pubB64.isNotBlank() && !result.containsKey(pubB64)) {
+                    val pubKey = E2eeCrypto.decodePublicKey(pubB64) ?: return@forEach
+                    result[pubB64] = KeyPair(pubKey, privKey)
+                }
+            }
+        }
+        // Also load any hash-indexed keys directly by reading their public key if missing
+        allEntries.keys.filter { it.startsWith(histCtPrefix) }.forEach { ctKey ->
+            val hash = ctKey.removePrefix(histCtPrefix)
+            val pubKeyPref = "$PREF_HIST_PUB_PREFIX${uid}_$hash"
+            val pubB64 = prefs.getString(pubKeyPref, null)
+            if (!pubB64.isNullOrBlank() && !result.containsKey(pubB64)) {
+                val pubKey = E2eeCrypto.decodePublicKey(pubB64) ?: return@forEach
+                val privKey = loadHistoricalKey(prefs, uid, pubB64) ?: return@forEach
+                result[pubB64] = KeyPair(pubKey, privKey)
+            }
+        }
+        return result
     }
 
     private fun encryptWithMasterKeyRetry(block: (SecretKey) -> Unit) {

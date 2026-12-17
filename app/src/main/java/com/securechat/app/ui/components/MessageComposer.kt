@@ -11,6 +11,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,6 +27,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Keyboard
@@ -55,9 +57,12 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.securechat.app.R
+import com.securechat.app.data.model.Message
 import com.securechat.app.ui.theme.SecureChatTheme
 
 @Composable
@@ -70,6 +75,9 @@ fun MessageComposer(
     onToggleEmojiPicker: () -> Unit,
     onPickImageClick: () -> Unit,
     onSendClick: () -> Unit,
+    replyTarget: Message? = null,
+    replyAuthorName: String = "",
+    onClearReply: () -> Unit = {},
     isSending: Boolean = false,
     isCompressingImage: Boolean = false,
     modifier: Modifier = Modifier
@@ -111,7 +119,101 @@ fun MessageComposer(
         MaterialTheme.colorScheme.surfaceContainer
     }
 
+    var cachedReplyTarget by remember { mutableStateOf(replyTarget) }
+    var cachedReplyAuthor by remember { mutableStateOf(replyAuthorName) }
+    if (replyTarget != null) {
+        cachedReplyTarget = replyTarget
+        cachedReplyAuthor = replyAuthorName
+    }
+
     Column(modifier = modifier.fillMaxWidth()) {
+        AnimatedVisibility(
+            visible = replyTarget != null,
+            enter = expandVertically(expandFrom = Alignment.Bottom) + fadeIn(),
+            exit = shrinkVertically(shrinkTowards = Alignment.Bottom) + fadeOut()
+        ) {
+            val activeReply = cachedReplyTarget
+            val previewText = when {
+                activeReply == null -> ""
+                activeReply.isDecryptionFailed -> stringResource(R.string.label_decryption_failed)
+                activeReply.text.isNotBlank() -> activeReply.text
+                activeReply.imageUrl != null -> stringResource(R.string.reply_photo_label)
+                else -> ""
+            }
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = MaterialTheme.colorScheme.surfaceContainerLow
+            ) {
+                Column {
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Reply,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(MaterialTheme.colorScheme.primary)
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                        if (activeReply?.imageUrl != null && !activeReply.isDecryptionFailed) {
+                            AsyncImage(
+                                model = activeReply.imageUrl,
+                                contentDescription = stringResource(R.string.cd_message_image),
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(RoundedCornerShape(6.dp)),
+                                contentScale = ContentScale.Crop
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.reply_to_sender, cachedReplyAuthor.ifBlank { stringResource(R.string.label_user_fallback) }),
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (previewText.isNotBlank()) {
+                                Text(
+                                    text = previewText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = onClearReply,
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = stringResource(R.string.cd_cancel_reply),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         AnimatedVisibility(
             visible = selectedImageModel != null,
             enter = expandVertically(expandFrom = Alignment.Bottom) + fadeIn(),
