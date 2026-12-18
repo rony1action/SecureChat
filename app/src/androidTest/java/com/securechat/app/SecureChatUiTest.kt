@@ -726,16 +726,15 @@ class SecureChatUiTest {
         }
 
         composeRule.onNodeWithText("Backup blocked by Firestore rules — publish firestore.rules").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("TURN relay (optional)").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Cross-network TURN relay").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Unrestricted background running").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("TURN relay (optional)").performScrollTo().performClick()
+        composeRule.onNodeWithText("Cross-network TURN relay").performScrollTo().performClick()
         composeRule.waitUntil(timeoutMillis = 3_000) {
             runCatching {
-                composeRule.onNodeWithText("Optional TURN relay").assertIsDisplayed()
+                composeRule.onNodeWithText("Save relay").assertIsDisplayed()
                 true
             }.getOrDefault(false)
         }
-        composeRule.onNodeWithText("Optional TURN relay").assertIsDisplayed()
         composeRule.onNodeWithText("Cancel").performClick()
         composeRule.onNodeWithText("Recovery code").performScrollTo().performClick()
         composeRule.onNodeWithText("Restore using another code").performClick()

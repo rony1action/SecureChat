@@ -171,6 +171,23 @@
     <string name="logout_confirm_message">You can sign back in anytime with your Google account.</string>
     <string name="logout_confirm_action">Log out</string>
     <string name="settings_emoji_attribution">Animated emoji by Google Noto Emoji (CC BY 4.0)</string>
+    <string name="settings_section_updates">App &amp; updates</string>
+    <string name="settings_update_title">Check for updates</string>
+    <string name="settings_update_checking">Checking GitHub releases…</string>
+    <string name="settings_update_current">Installed: v%1$s (build %2$d)</string>
+    <string name="settings_update_available">New version ready: %1$s · Tap to download &amp; install</string>
+    <string name="settings_update_uptodate">You are on the latest version (v%1$s)</string>
+    <string name="settings_update_check_failed">Could not check updates. Tap to retry.</string>
+    <string name="update_dialog_title">App update available</string>
+    <string name="update_dialog_ready">%1$s is ready to download and install.</string>
+    <string name="update_dialog_ready_with_size">%1$s (%2$s) is ready to download and install.</string>
+    <string name="update_permission_hint">Enable "Allow from this source" first to install updates directly inside SecureChat.</string>
+    <string name="update_downloading">Downloading update…</string>
+    <string name="update_downloading_progress">Downloaded %1$s of %2$s</string>
+    <string name="update_download_failed">Download failed. Check your connection and try again.</string>
+    <string name="update_action_download_install">Download &amp; Update</string>
+    <string name="update_action_allow_install">Allow &amp; Install</string>
+    <string name="update_action_later">Later</string>
 
     <!-- Navigation Tabs -->
     <string name="tab_chats">Chats</string>
@@ -179,6 +196,25 @@
 
     <!-- Calls -->
     <string name="calls_title">Calls</string>
+    <string name="calls_filter_all">All</string>
+    <string name="calls_filter_missed">Missed</string>
+    <string name="calls_search_placeholder">Search calls…</string>
+    <string name="calls_empty_missed_title">No missed calls</string>
+    <string name="calls_empty_missed_subtitle">Missed incoming calls will appear here.</string>
+    <string name="call_status_missed">Missed</string>
+    <string name="call_status_declined">Declined</string>
+    <string name="call_time_just_now">Just now</string>
+    <string name="call_time_minutes_ago">%1$d min ago</string>
+    <string name="call_time_hours_ago">%1$d hr ago</string>
+    <string name="call_time_days_ago">%1$d days ago</string>
+    <string name="call_duration_seconds">%1$ds</string>
+    <string name="call_duration_minutes">%1$dm</string>
+    <string name="call_duration_minutes_seconds">%1$dm %2$ds</string>
+    <string name="call_duration_hours_minutes">%1$dh %2$dm</string>
+    <string name="call_badge_voice">Encrypted voice</string>
+    <string name="call_badge_video">Encrypted video</string>
+    <string name="cd_call_fit_toggle">Toggle video fit or fill</string>
+    <string name="action_clear_search">Clear search</string>
     <string name="empty_calls_title">No recent calls</string>
     <string name="empty_calls_subtitle">Audio and video calls you place or receive appear here.</string>
     <string name="error_loading_calls">Could not load call history.</string>

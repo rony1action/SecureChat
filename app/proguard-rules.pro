@@ -28,7 +28,20 @@
 # Keep DataStore / Protobuf generated classes
 -keepclassmembers class * extends androidx.datastore.preferences.protobuf.GeneratedMessageLite { *; }
 
-# Keep WorkManager / InstallReceiver / Background CallForegroundService entry points
+# Keep WorkManager / Room / Startup / InstallReceiver / Background CallForegroundService entry points
+# Under AGP 9 R8 full mode, keep constructors explicitly for reflection-instantiated classes.
+-keep class * extends androidx.room.RoomDatabase {
+    <init>();
+}
+-keep class androidx.work.impl.WorkDatabase_Impl { *; }
+-keep class * extends androidx.work.ListenableWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}
+-keep class * extends androidx.startup.Initializer {
+    <init>();
+}
+-keep class androidx.work.WorkManagerInitializer { *; }
+-keep class androidx.work.impl.background.** { *; }
 -keep class com.securechat.app.update.UpdateWorker { *; }
 -keep class com.securechat.app.update.InstallReceiver { *; }
 -keep class com.securechat.app.service.CallForegroundService { *; }

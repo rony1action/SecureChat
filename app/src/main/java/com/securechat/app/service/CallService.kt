@@ -1,9 +1,14 @@
 package com.securechat.app.service
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.securechat.app.BuildConfig
 import com.securechat.app.data.model.CallRecord
@@ -31,18 +36,19 @@ import org.webrtc.Camera2Enumerator
 import org.webrtc.CameraEnumerator
 import org.webrtc.CameraVideoCapturer
 import org.webrtc.DataChannel
+import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpParameters
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SoftwareVideoDecoderFactory
-import org.webrtc.SoftwareVideoEncoderFactory
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoCapturer
 import org.webrtc.VideoSource
@@ -126,6 +132,11 @@ object CallService {
     private var videoSource: VideoSource? = null
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
     private var videoCapturer: VideoCapturer? = null
+    private var captureWidth: Int = 640
+    private var captureHeight: Int = 480
+    private var captureFps: Int = 24
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var audioDeviceCallback: AudioDeviceCallback? = null
     private var appContext: Context? = null
 
     private var currentIncomingOfferSdp: String = ""
@@ -140,6 +151,7 @@ object CallService {
     private val pendingRemoteIce = mutableListOf<IceCandidate>()
     private val signalingJobs = mutableListOf<Job>()
     private var connectingHintJob: Job? = null
+    private var statsJob: Job? = null
     private val seenFinalizedCallIds = LinkedHashSet<String>()
 
     fun getEglContext(): EglBase.Context? = runCatching {
@@ -354,8 +366,9 @@ object CallService {
             return
         }
 
+        val startOnSpeaker = isVideoCall && !hasExternalAudioDevice(appCtx)
         ensurePeerConnectionFactory(appCtx)
-        configureAudioSession(appCtx, speakerOn = isVideoCall)
+        configureAudioSession(appCtx, speakerOn = startOnSpeaker)
         remoteDescriptionApplied = false
         appliedOfferSdp = ""
         appliedAnswerSdp = ""
@@ -381,7 +394,7 @@ object CallService {
             isOutgoing = true,
             phase = CallPhase.DIALING,
             isMuted = false,
-            isSpeakerOn = isVideoCall,
+            isSpeakerOn = startOnSpeaker,
             isCameraEnabled = isVideoCall,
             isFrontCamera = true
         )
@@ -438,6 +451,10 @@ object CallService {
                         return
                     }
                     appliedOfferSdp = offer.description
+                    val videoSummary = offer.description.lines().filter {
+                        it.startsWith("m=video") || it.startsWith("a=send") || it.startsWith("a=recv") || it.startsWith("a=inactive")
+                    }.joinToString(" | ")
+                    Log.i(TAG, "Caller offer SDP summary: $videoSummary")
                     pc.setLocalDescription(object : SimpleSdpObserver() {
                         override fun onSetSuccess() {
                             Log.i(TAG, "Caller setLocalDescription(offer) succeeded")
@@ -523,15 +540,21 @@ object CallService {
 
         val appCtx = context.applicationContext
         appContext = appCtx
+        val startOnSpeaker = state.isVideoCall && !hasExternalAudioDevice(appCtx)
         ensurePeerConnectionFactory(appCtx)
-        configureAudioSession(appCtx, speakerOn = state.isVideoCall)
+        configureAudioSession(appCtx, speakerOn = startOnSpeaker)
         remoteDescriptionApplied = false
         synchronized(iceLock) {
             pendingLocalIce.clear()
             pendingRemoteIce.clear()
         }
 
-        activeCallFlow.value = state.copy(phase = CallPhase.CONNECTING, errorMessage = null, isFrontCamera = true)
+        activeCallFlow.value = state.copy(
+            phase = CallPhase.CONNECTING,
+            errorMessage = null,
+            isSpeakerOn = startOnSpeaker,
+            isFrontCamera = true
+        )
         CallForegroundService.syncCallState(appCtx)
         startConnectingHintTimer(state.callId)
 
@@ -578,6 +601,10 @@ object CallService {
                         pc.createAnswer(object : SimpleSdpObserver() {
                             override fun onCreateSuccess(desc: SessionDescription?) {
                                 val answer = desc ?: return
+                                val videoSummary = answer.description.lines().filter {
+                                    it.startsWith("m=video") || it.startsWith("a=send") || it.startsWith("a=recv") || it.startsWith("a=inactive")
+                                }.joinToString(" | ")
+                                Log.i(TAG, "Callee answer SDP summary: $videoSummary")
                                 pc.setLocalDescription(object : SimpleSdpObserver() {
                                     override fun onSetSuccess() {
                                         Log.i(TAG, "Callee setLocalDescription(answer) succeeded for ${state.callId}")
@@ -639,7 +666,16 @@ object CallService {
             } else {
                 finalStatus
             }
-            scope.launch { ChatRepository.instance.updateCallStatus(state.callId, statusToWrite) }
+            val durationSeconds = if (
+                statusToWrite == "ended" &&
+                state.phase == CallPhase.CONNECTED &&
+                state.connectedAtMillis != null
+            ) {
+                ((System.currentTimeMillis() - state.connectedAtMillis) / 1000L).coerceAtLeast(1L)
+            } else {
+                null
+            }
+            scope.launch { ChatRepository.instance.updateCallStatus(state.callId, statusToWrite, durationSeconds) }
         }
         cleanupResources()
         activeCallFlow.value = null
@@ -669,12 +705,24 @@ object CallService {
         if (!state.isVideoCall) return
         val nextEnabled = !state.isCameraEnabled
         localVideoTrackFlow.value?.setEnabled(nextEnabled)
+        runCatching {
+            val capturer = videoCapturer
+            if (capturer != null) {
+                if (nextEnabled) {
+                    capturer.startCapture(captureWidth, captureHeight, captureFps)
+                } else {
+                    capturer.stopCapture()
+                }
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to toggle camera capture state ($nextEnabled)", err)
+        }
         activeCallFlow.value = state.copy(isCameraEnabled = nextEnabled)
     }
 
     fun switchCamera() {
         val state = activeCallFlow.value ?: return
-        if (!state.isVideoCall) return
+        if (!state.isVideoCall || !state.isCameraEnabled) return
         val expectedFront = !state.isFrontCamera
         (videoCapturer as? CameraVideoCapturer)?.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
             override fun onCameraSwitchDone(isFrontCamera: Boolean) {
@@ -896,10 +944,11 @@ object CallService {
             eglBase = EglBase.create()
         }
         if (peerConnectionFactory == null) {
+            val eglContext = eglBase!!.eglBaseContext
             peerConnectionFactory = PeerConnectionFactory.builder()
-                // Use libvpx VP8/VP9 software codecs to avoid MediaTek/custom-ROM hardware OMX green/black frames.
+                // Decode in software (VP8/VP9/AV1) to avoid MediaTek OMX decoder hangs while allowing HW/SW VP8 encode.
                 .setVideoDecoderFactory(SoftwareVideoDecoderFactory())
-                .setVideoEncoderFactory(SoftwareVideoEncoderFactory())
+                .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglContext, true, false))
                 .createPeerConnectionFactory()
         }
     }
@@ -1007,6 +1056,9 @@ object CallService {
             val captureSetup = createCameraCapturerAndFormat(context)
             if (captureSetup != null) {
                 val (capturer, width, height, fps) = captureSetup
+                captureWidth = width
+                captureHeight = height
+                captureFps = fps
                 val texHelper = SurfaceTextureHelper.create("WebRtcCaptureThread", eglBase!!.eglBaseContext)
                 val vSrc = factory.createVideoSource(capturer.isScreencast)
                 capturer.initialize(texHelper, context, vSrc.capturerObserver)
@@ -1019,15 +1071,17 @@ object CallService {
                 videoSource = vSrc
                 localVideoTrackFlow.value = vTrack
                 val videoSender = pc.addTrack(vTrack, listOf("ARDAMS"))
-                // Cap video bitrate/fps so cross-network TURN/mobile-data links keep steady keyframes.
+                // Balance resolution/bitrate so cross-network free TURN & cellular links sustain keyframes smoothly.
                 runCatching {
                     val params = videoSender.parameters
+                    params.degradationPreference = RtpParameters.DegradationPreference.BALANCED
                     params.encodings.forEach { enc ->
-                        enc.maxBitrateBps = 750_000
-                        enc.minBitrateBps = 120_000
-                        enc.maxFramerate = 24
+                        enc.maxBitrateBps = 400_000
+                        enc.minBitrateBps = 80_000
+                        enc.maxFramerate = fps
                     }
-                    videoSender.parameters = params
+                    val updated = videoSender.setParameters(params)
+                    Log.i(TAG, "Configured videoSender parameters (updated=$updated, ${width}x${height}@${fps}fps)")
                 }
             }
         }
@@ -1051,47 +1105,177 @@ object CallService {
         val chosenDevice = devices.firstOrNull { enumerator.isFrontFacing(it) }
             ?: devices.firstOrNull()
             ?: return null
-        val capturer = enumerator.createCapturer(chosenDevice, null) ?: return null
+        val capturer = enumerator.createCapturer(
+            chosenDevice,
+            object : CameraVideoCapturer.CameraEventsHandler {
+                override fun onCameraError(errorDescription: String?) {
+                    Log.e(TAG, "Camera error ($chosenDevice): $errorDescription")
+                }
+
+                override fun onCameraDisconnected() {
+                    Log.w(TAG, "Camera disconnected ($chosenDevice)")
+                }
+
+                override fun onCameraFreezed(errorDescription: String?) {
+                    Log.w(TAG, "Camera freezed ($chosenDevice): $errorDescription")
+                }
+
+                override fun onCameraOpening(cameraName: String?) {
+                    Log.i(TAG, "Camera opening: $cameraName")
+                }
+
+                override fun onFirstFrameAvailable() {
+                    Log.i(TAG, "Camera captured first local frame ($chosenDevice)")
+                }
+
+                override fun onCameraClosed() {
+                    Log.i(TAG, "Camera closed ($chosenDevice)")
+                }
+            }
+        ) ?: return null
         val formats = enumerator.getSupportedFormats(chosenDevice).orEmpty()
         val chosenFormat = formats
-            .filter { it.width in 320..960 && it.height in 240..720 }
-            .minByOrNull { kotlin.math.abs(it.width - 640) + kotlin.math.abs(it.height - 480) }
-            ?: formats.firstOrNull()
-        val width = chosenFormat?.width ?: 640
-        val height = chosenFormat?.height ?: 480
-        val maxFps = ((chosenFormat?.framerate?.max ?: 24_000) / 1000).coerceIn(15, 24)
+            .filter { it.width in 320..640 && it.height in 240..480 }
+            .minByOrNull { kotlin.math.abs(it.width - 480) + kotlin.math.abs(it.height - 360) }
+            ?: formats.minByOrNull { kotlin.math.abs(it.width - 640) + kotlin.math.abs(it.height - 480) }
+        val width = chosenFormat?.width ?: 480
+        val height = chosenFormat?.height ?: 360
+        val maxFps = ((chosenFormat?.framerate?.max ?: 20_000) / 1000).coerceIn(15, 20)
         return CaptureSetup(capturer, width, height, maxFps)
     }
 
-    private fun configureAudioSession(context: Context, speakerOn: Boolean) {
-        (context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.apply {
-            mode = AudioManager.MODE_IN_COMMUNICATION
-            isMicrophoneMute = false
-            applySpeakerRouting(context, speakerOn)
+    private fun hasExternalAudioDevice(context: Context): Boolean {
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audioManager.availableCommunicationDevices.any { isBluetoothCommType(it.type) || isWiredCommType(it.type) }
+        } else {
+            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+                isBluetoothCommType(it.type) || isWiredCommType(it.type)
+            }
         }
+    }
+
+    private fun isBluetoothCommType(type: Int): Boolean =
+        type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+            type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                (type == AudioDeviceInfo.TYPE_BLE_HEADSET || type == AudioDeviceInfo.TYPE_HEARING_AID))
+
+    private fun isWiredCommType(type: Int): Boolean =
+        type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+            type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+            type == AudioDeviceInfo.TYPE_USB_HEADSET
+
+    private fun configureAudioSession(context: Context, speakerOn: Boolean) {
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val focusReq = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAcceptsDelayedFocusGain(true)
+                .setOnAudioFocusChangeListener {}
+                .build()
+                .also { audioFocusRequest = it }
+            runCatching { audioManager.requestAudioFocus(focusReq) }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching {
+                audioManager.requestAudioFocus(
+                    null,
+                    AudioManager.STREAM_VOICE_CALL,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT
+                )
+            }
+        }
+        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        audioManager.isMicrophoneMute = false
+        registerAudioDeviceCallback(context, audioManager)
+        applySpeakerRouting(context, speakerOn)
+    }
+
+    private fun registerAudioDeviceCallback(context: Context, audioManager: AudioManager) {
+        if (audioDeviceCallback != null) return
+        val callback = object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+                val hasExternal = addedDevices.any { isBluetoothCommType(it.type) || isWiredCommType(it.type) }
+                if (hasExternal) {
+                    val current = activeCallFlow.value ?: return
+                    activeCallFlow.value = current.copy(isSpeakerOn = false)
+                    applySpeakerRouting(context, speakerOn = false)
+                }
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                val lostExternal = removedDevices.any { isBluetoothCommType(it.type) || isWiredCommType(it.type) }
+                if (lostExternal) {
+                    val current = activeCallFlow.value ?: return
+                    val fallbackSpeaker = current.isVideoCall && !hasExternalAudioDevice(context)
+                    activeCallFlow.value = current.copy(isSpeakerOn = fallbackSpeaker)
+                    applySpeakerRouting(context, speakerOn = fallbackSpeaker)
+                }
+            }
+        }
+        audioDeviceCallback = callback
+        runCatching { audioManager.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper())) }
     }
 
     private fun applySpeakerRouting(context: Context, speakerOn: Boolean) {
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (speakerOn) {
-                val speaker = audioManager.availableCommunicationDevices
-                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                if (speaker != null) {
-                    audioManager.setCommunicationDevice(speaker)
-                }
+            val devices = audioManager.availableCommunicationDevices
+            val targetDevice = if (speakerOn) {
+                devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
             } else {
-                val earpiece = audioManager.availableCommunicationDevices
-                    .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
-                if (earpiece != null) {
-                    audioManager.setCommunicationDevice(earpiece)
-                } else {
-                    audioManager.clearCommunicationDevice()
-                }
+                devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLE_HEADSET }
+                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_HEARING_AID }
+                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
+                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
+                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES }
+                    ?: devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE }
+            }
+            if (targetDevice != null) {
+                val ok = runCatching { audioManager.setCommunicationDevice(targetDevice) }.getOrDefault(false)
+                Log.i(TAG, "setCommunicationDevice(speakerOn=$speakerOn type=${targetDevice.type}) -> $ok")
+            } else {
+                runCatching { audioManager.clearCommunicationDevice() }
             }
         } else {
-            @Suppress("DEPRECATION")
-            audioManager.isSpeakerphoneOn = speakerOn
+            val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            val hasWired = outputs.any { isWiredCommType(it.type) }
+            val hasBt = outputs.any { isBluetoothCommType(it.type) }
+            if (speakerOn) {
+                runCatching {
+                    @Suppress("DEPRECATION")
+                    audioManager.isBluetoothScoOn = false
+                    @Suppress("DEPRECATION")
+                    audioManager.stopBluetoothSco()
+                }
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn = true
+            } else {
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn = false
+                if (!hasWired && hasBt) {
+                    runCatching {
+                        @Suppress("DEPRECATION")
+                        audioManager.startBluetoothSco()
+                        @Suppress("DEPRECATION")
+                        audioManager.isBluetoothScoOn = true
+                    }
+                } else {
+                    runCatching {
+                        @Suppress("DEPRECATION")
+                        audioManager.isBluetoothScoOn = false
+                        @Suppress("DEPRECATION")
+                        audioManager.stopBluetoothSco()
+                    }
+                }
+            }
         }
     }
 
@@ -1126,6 +1310,10 @@ object CallService {
                 override fun onCreateSuccess(desc: SessionDescription?) {
                     val offer = desc ?: return
                     appliedOfferSdp = offer.description
+                    val videoSummary = offer.description.lines().filter {
+                        it.startsWith("m=video") || it.startsWith("a=send") || it.startsWith("a=recv") || it.startsWith("a=inactive")
+                    }.joinToString(" | ")
+                    Log.i(TAG, "Caller offer SDP summary: $videoSummary")
                     pc.setLocalDescription(object : SimpleSdpObserver() {
                         override fun onSetSuccess() {
                             scope.launch {
@@ -1154,6 +1342,10 @@ object CallService {
         connectingHintJob?.cancel()
         connectingHintJob = null
         val current = activeCallFlow.value ?: return
+        // Re-apply audio mode & speaker/earpiece routing once WebRTC media starts flowing.
+        appContext?.let { ctx ->
+            configureAudioSession(ctx, speakerOn = current.isSpeakerOn)
+        }
         if (current.phase != CallPhase.CONNECTED || current.errorMessage != null) {
             Log.i(TAG, "PeerConnection CONNECTED for ${current.callId}")
             activeCallFlow.value = current.copy(
@@ -1161,12 +1353,48 @@ object CallService {
                 connectedAtMillis = current.connectedAtMillis ?: System.currentTimeMillis(),
                 errorMessage = null
             )
+            startVideoStatsMonitor(current.callId)
+        }
+    }
+
+    private fun startVideoStatsMonitor(callId: String) {
+        statsJob?.cancel()
+        statsJob = scope.launch {
+            while (true) {
+                val current = activeCallFlow.value ?: break
+                if (current.callId != callId) break
+                val pc = peerConnection ?: break
+                pc.getStats { report ->
+                    val statsMap = report.statsMap
+                    val nominatedPair = statsMap.values.firstOrNull {
+                        it.type == "candidate-pair" && it.members["nominated"] == true
+                    }
+                    val localCand = nominatedPair?.members?.get("localCandidateId")?.let { statsMap[it] }
+                    val remoteCand = nominatedPair?.members?.get("remoteCandidateId")?.let { statsMap[it] }
+                    val outVideo = statsMap.values.firstOrNull {
+                        it.type == "outbound-rtp" && it.members["kind"] == "video"
+                    }
+                    val inVideo = statsMap.values.firstOrNull {
+                        it.type == "inbound-rtp" && it.members["kind"] == "video"
+                    }
+                    Log.i(
+                        TAG,
+                        "Stats[$callId] pair=${localCand?.members?.get("candidateType")}/${localCand?.members?.get("protocol")}->${remoteCand?.members?.get("candidateType")}/${remoteCand?.members?.get("protocol")} " +
+                            "outVideo(enc=${outVideo?.members?.get("framesEncoded")},bytes=${outVideo?.members?.get("bytesSent")},impl=${outVideo?.members?.get("encoderImplementation")}) " +
+                            "inVideo(recv=${inVideo?.members?.get("framesReceived")},dec=${inVideo?.members?.get("framesDecoded")},bytes=${inVideo?.members?.get("bytesReceived")},impl=${inVideo?.members?.get("decoderImplementation")}) " +
+                            "tracks(local=${localVideoTrackFlow.value?.enabled()},remote=${remoteVideoTrackFlow.value?.enabled()})"
+                    )
+                }
+                delay(4_000L)
+            }
         }
     }
 
     private fun cancelSignalingJobs() {
         connectingHintJob?.cancel()
         connectingHintJob = null
+        statsJob?.cancel()
+        statsJob = null
         signalingJobs.forEach { it.cancel() }
         signalingJobs.clear()
     }
@@ -1209,10 +1437,25 @@ object CallService {
 
         appContext?.let { ctx ->
             (ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.apply {
+                audioDeviceCallback?.let { cb -> runCatching { unregisterAudioDeviceCallback(cb) } }
+                audioDeviceCallback = null
                 isMicrophoneMute = false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    audioFocusRequest?.let { req -> runCatching { abandonAudioFocusRequest(req) } }
+                } else {
+                    @Suppress("DEPRECATION")
+                    runCatching { abandonAudioFocus(null) }
+                }
+                audioFocusRequest = null
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     clearCommunicationDevice()
                 } else {
+                    runCatching {
+                        @Suppress("DEPRECATION")
+                        isBluetoothScoOn = false
+                        @Suppress("DEPRECATION")
+                        stopBluetoothSco()
+                    }
                     @Suppress("DEPRECATION")
                     isSpeakerphoneOn = false
                 }

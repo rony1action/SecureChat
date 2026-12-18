@@ -42,6 +42,7 @@ data class CallRecord(
     val calleeId: String = "",
     val type: String = "voice",
     val status: String = "ringing",
+    val durationSeconds: Long = 0L,
     val timestamp: Timestamp = Timestamp.now(),
     val offerSdp: String = "",
     val answerSdp: String = ""

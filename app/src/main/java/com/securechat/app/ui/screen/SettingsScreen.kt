@@ -27,6 +27,7 @@ import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SettingsSuggest
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.*
@@ -49,6 +50,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.securechat.app.BuildConfig
 import com.securechat.app.R
 import com.securechat.app.data.model.UserProfile
 import com.securechat.app.data.repository.ChatRepository
@@ -56,6 +58,9 @@ import com.securechat.app.service.CallService
 import com.securechat.app.ui.components.UserAvatarWithPresence
 import com.securechat.app.ui.theme.LocalThemeController
 import com.securechat.app.ui.theme.ThemeSelection
+import com.securechat.app.update.AppUpdater
+import com.securechat.app.update.Update
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -97,6 +102,10 @@ fun SettingsScreen(
     var isIgnoringBatteryOpt by remember {
         mutableStateOf(isAppIgnoringBatteryOptimizations(context))
     }
+    val availableUpdate by AppUpdater.availableUpdate.collectAsState()
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var updateStatusChecked by remember { mutableStateOf(false) }
+    var updateCheckFailed by remember { mutableStateOf(false) }
 
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -262,6 +271,34 @@ fun SettingsScreen(
         onRequestIgnoreBatteryOptimizations = {
             openBatteryOptimizationSettings(context)
         },
+        availableUpdate = availableUpdate,
+        isCheckingUpdate = isCheckingUpdate,
+        updateStatusChecked = updateStatusChecked,
+        updateCheckFailed = updateCheckFailed,
+        onCheckForUpdatesClick = {
+            val existing = availableUpdate
+            if (existing != null) {
+                AppUpdater.showPrompt()
+            } else if (!isCheckingUpdate) {
+                isCheckingUpdate = true
+                updateCheckFailed = false
+                scope.launch {
+                    try {
+                        val found = AppUpdater.check(context, openPromptIfFound = true)
+                        updateStatusChecked = true
+                        if (found == null) {
+                            updateCheckFailed = false
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        updateCheckFailed = true
+                    } finally {
+                        isCheckingUpdate = false
+                    }
+                }
+            }
+        },
         snackbarHostState = snackbarHostState,
         showBackButton = showBackButton,
         bottomContentPadding = bottomContentPadding,
@@ -313,6 +350,11 @@ fun SettingsScreenContent(
     onSaveTurnRelayConfig: () -> Unit = {},
     isIgnoringBatteryOptimizations: Boolean = false,
     onRequestIgnoreBatteryOptimizations: () -> Unit = {},
+    availableUpdate: Update? = null,
+    isCheckingUpdate: Boolean = false,
+    updateStatusChecked: Boolean = false,
+    updateCheckFailed: Boolean = false,
+    onCheckForUpdatesClick: () -> Unit = {},
     snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
     showBackButton: Boolean = true,
     bottomContentPadding: Dp = 0.dp,
@@ -889,6 +931,81 @@ fun SettingsScreenContent(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(24.dp))
+
+                SettingsSectionTitle(stringResource(R.string.settings_section_updates))
+                SettingsGroupCard {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .sizeIn(minHeight = 64.dp)
+                            .clickable(role = Role.Button, onClick = onCheckForUpdatesClick)
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SettingsRowIcon(
+                            icon = Icons.Outlined.SystemUpdate,
+                            containerColor = if (availableUpdate != null) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.primaryContainer
+                            },
+                            contentColor = if (availableUpdate != null) {
+                                MaterialTheme.colorScheme.onPrimary
+                            } else {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            }
+                        )
+                        Spacer(modifier = Modifier.width(16.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.settings_update_title),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = when {
+                                    isCheckingUpdate -> stringResource(R.string.settings_update_checking)
+                                    availableUpdate != null -> stringResource(
+                                        R.string.settings_update_available,
+                                        availableUpdate.name
+                                    )
+                                    updateCheckFailed -> stringResource(R.string.settings_update_check_failed)
+                                    updateStatusChecked -> stringResource(
+                                        R.string.settings_update_uptodate,
+                                        BuildConfig.VERSION_NAME
+                                    )
+                                    else -> stringResource(
+                                        R.string.settings_update_current,
+                                        BuildConfig.VERSION_NAME,
+                                        BuildConfig.VERSION_CODE
+                                    )
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = when {
+                                    availableUpdate != null -> MaterialTheme.colorScheme.primary
+                                    updateCheckFailed -> MaterialTheme.colorScheme.error
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                            )
+                        }
+                        if (isCheckingUpdate) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp
+                            )
+                        } else if (availableUpdate != null) {
+                            FilledTonalButton(
+                                onClick = onCheckForUpdatesClick,
+                                modifier = Modifier.sizeIn(minHeight = 40.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(stringResource(R.string.update_action_download_install))
+                            }
                         }
                     }
                 }

@@ -5,10 +5,15 @@ import com.securechat.app.data.model.CallRecord
 import com.securechat.app.data.model.getOptimizedGooglePhotoUrl
 import com.securechat.app.service.CallService
 import com.securechat.app.service.NotificationPayloadFormatter
+import com.securechat.app.ui.screen.CallRelativeTimeBucket
+import com.securechat.app.ui.screen.classifyCallRelativeTime
+import com.securechat.app.ui.screen.formatCallDurationPlain
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Calendar
 import java.util.Date
 
 class CallServiceAndProfileTest {
@@ -194,5 +199,55 @@ class CallServiceAndProfileTest {
         assertEquals(NotificationPayloadFormatter.EventType.INCOMING_CALL, callResult.eventType)
         assertEquals("SecureChat", callResult.title)
         assertTrue(callResult.isIncomingCall)
+    }
+
+    @Test
+    fun formatCallDurationAndRelativeTimeCoverExpectedBuckets() {
+        assertNull(formatCallDurationPlain(0L))
+        assertNull(formatCallDurationPlain(-5L))
+        assertEquals("42s", formatCallDurationPlain(42L))
+        assertEquals("2m", formatCallDurationPlain(120L))
+        assertEquals("2m 15s", formatCallDurationPlain(135L))
+        assertEquals("1h 5m", formatCallDurationPlain(3900L))
+
+        val nowCal = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 18, 15, 30, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val now = nowCal.timeInMillis
+
+        val justNow = classifyCallRelativeTime(now - 25_000L, now)
+        assertEquals(CallRelativeTimeBucket.JUST_NOW, justNow.bucket)
+
+        val fiveMin = classifyCallRelativeTime(now - 5 * 60_000L, now)
+        assertEquals(CallRelativeTimeBucket.MINUTES_AGO, fiveMin.bucket)
+        assertEquals(5, fiveMin.value)
+
+        val twoHours = classifyCallRelativeTime(now - 2 * 3_600_000L, now)
+        assertEquals(CallRelativeTimeBucket.HOURS_AGO, twoHours.bucket)
+        assertEquals(2, twoHours.value)
+
+        val yesterday = classifyCallRelativeTime(now - 24 * 3_600_000L, now)
+        assertEquals(CallRelativeTimeBucket.YESTERDAY, yesterday.bucket)
+
+        val threeDays = classifyCallRelativeTime(now - 3L * 86_400_000L, now)
+        assertEquals(CallRelativeTimeBucket.DAYS_AGO, threeDays.bucket)
+        assertEquals(3, threeDays.value)
+
+        val sameYearOlder = Calendar.getInstance().apply {
+            set(2026, Calendar.OCTOBER, 5, 12, 0, 0)
+        }.timeInMillis
+        assertEquals(
+            CallRelativeTimeBucket.DATE_SAME_YEAR,
+            classifyCallRelativeTime(sameYearOlder, now).bucket
+        )
+
+        val previousYear = Calendar.getInstance().apply {
+            set(2025, Calendar.DECEMBER, 20, 12, 0, 0)
+        }.timeInMillis
+        assertEquals(
+            CallRelativeTimeBucket.DATE_OTHER_YEAR,
+            classifyCallRelativeTime(previousYear, now).bucket
+        )
     }
 }

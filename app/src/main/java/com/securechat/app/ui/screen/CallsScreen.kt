@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -13,6 +14,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CallMade
+import androidx.compose.material.icons.automirrored.filled.CallMissed
+import androidx.compose.material.icons.automirrored.filled.CallMissedOutgoing
 import androidx.compose.material.icons.automirrored.filled.CallReceived
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.outlined.Call
@@ -40,9 +43,14 @@ import com.securechat.app.ui.components.ErrorState
 import com.securechat.app.ui.components.LoadingState
 import com.securechat.app.ui.components.UserAvatarWithPresence
 import com.securechat.app.ui.components.isPeerOnlineForViewer
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun CallsScreen(bottomContentPadding: Dp = 0.dp) {
@@ -175,6 +183,11 @@ fun CallsScreen(bottomContentPadding: Dp = 0.dp) {
             }
             if (isVideoCall && ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
                 add(Manifest.permission.CAMERA)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED
+            ) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
             }
         }
         if (needed.isEmpty()) {
@@ -412,6 +425,13 @@ fun CallsScreenContent(
                         )
                     }
                     else -> {
+                        var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+                        LaunchedEffect(Unit) {
+                            while (true) {
+                                delay(30_000L)
+                                nowMillis = System.currentTimeMillis()
+                            }
+                        }
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(vertical = 8.dp)
@@ -427,13 +447,10 @@ fun CallsScreenContent(
                                     ?: stringResource(R.string.label_unknown_user)
                                 val isOutgoing = record.callerId == currentUserId
                                 val isVideo = record.type == "video"
-                                val directionLabel = stringResource(
-                                    if (isOutgoing) R.string.call_direction_outgoing else R.string.call_direction_incoming
-                                )
-                                val typeLabel = stringResource(
-                                    if (isVideo) R.string.call_type_video else R.string.call_type_voice
-                                )
-                                val timeLabel = formatTimestampShort(record.timestamp)
+                                val isMissed = record.status in setOf("missed", "declined")
+                                val timeAgoText = formatCallTimeAgoText(record.timestamp.toDate().time, nowMillis)
+                                val durationText = formatCallDurationText(record.durationSeconds)
+                                val timeLabel = if (durationText != null) "$timeAgoText · $durationText" else timeAgoText
 
                                 CallRecordRow(
                                     displayName = displayName,
@@ -441,7 +458,9 @@ fun CallsScreenContent(
                                     email = peer?.email,
                                     isOnline = isPeerOnlineForViewer(viewerCanSeePresence, peer),
                                     isOutgoing = isOutgoing,
-                                    subtitle = "$directionLabel · $typeLabel · $timeLabel",
+                                    isMissed = isMissed,
+                                    isVideo = isVideo,
+                                    timeLabel = timeLabel,
                                     onAudioCallClick = { onAudioCallClick(otherUserId, displayName) },
                                     onVideoCallClick = { onVideoCallClick(otherUserId, displayName) }
                                 )
@@ -461,10 +480,32 @@ private fun CallRecordRow(
     email: String?,
     isOnline: Boolean,
     isOutgoing: Boolean,
-    subtitle: String,
+    isMissed: Boolean,
+    isVideo: Boolean,
+    timeLabel: String,
     onAudioCallClick: () -> Unit,
     onVideoCallClick: () -> Unit
 ) {
+    val directionIcon = when {
+        isMissed && !isOutgoing -> Icons.AutoMirrored.Filled.CallMissed
+        isMissed && isOutgoing -> Icons.AutoMirrored.Filled.CallMissedOutgoing
+        isOutgoing -> Icons.AutoMirrored.Filled.CallMade
+        else -> Icons.AutoMirrored.Filled.CallReceived
+    }
+    val directionTint = when {
+        isMissed && !isOutgoing -> MaterialTheme.colorScheme.error
+        isMissed && isOutgoing -> MaterialTheme.colorScheme.onSurfaceVariant
+        else -> MaterialTheme.colorScheme.primary
+    }
+    val directionDesc = stringResource(
+        when {
+            isMissed && !isOutgoing -> R.string.call_status_missed
+            isOutgoing -> R.string.call_direction_outgoing
+            else -> R.string.call_direction_incoming
+        }
+    )
+    val typeDesc = stringResource(if (isVideo) R.string.call_type_video else R.string.call_type_voice)
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -486,25 +527,33 @@ private fun CallRecordRow(
             Text(
                 text = displayName,
                 style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface,
+                color = if (isMissed && !isOutgoing) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Spacer(modifier = Modifier.height(2.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Spacer(modifier = Modifier.height(3.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
                 Icon(
-                    imageVector = if (isOutgoing) {
-                        Icons.AutoMirrored.Filled.CallMade
-                    } else {
-                        Icons.AutoMirrored.Filled.CallReceived
-                    },
+                    imageVector = directionIcon,
+                    contentDescription = directionDesc,
+                    tint = directionTint,
+                    modifier = Modifier.size(15.dp)
+                )
+                Icon(
+                    imageVector = if (isVideo) Icons.Outlined.Videocam else Icons.Outlined.Call,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(14.dp)
                 )
-                Spacer(modifier = Modifier.width(4.dp))
                 Text(
-                    text = subtitle,
+                    text = timeLabel,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -532,6 +581,107 @@ private fun CallRecordRow(
                 tint = MaterialTheme.colorScheme.primary
             )
         }
+    }
+}
+
+internal enum class CallRelativeTimeBucket {
+    JUST_NOW,
+    MINUTES_AGO,
+    HOURS_AGO,
+    YESTERDAY,
+    DAYS_AGO,
+    DATE_SAME_YEAR,
+    DATE_OTHER_YEAR
+}
+
+internal data class CallRelativeTimeResult(
+    val bucket: CallRelativeTimeBucket,
+    val value: Int = 0
+)
+
+internal fun classifyCallRelativeTime(
+    timestampMillis: Long,
+    nowMillis: Long
+): CallRelativeTimeResult {
+    val diff = (nowMillis - timestampMillis).coerceAtLeast(0L)
+    if (diff < 60_000L) return CallRelativeTimeResult(CallRelativeTimeBucket.JUST_NOW)
+    if (diff < 3_600_000L) {
+        return CallRelativeTimeResult(
+            CallRelativeTimeBucket.MINUTES_AGO,
+            (diff / 60_000L).toInt().coerceAtLeast(1)
+        )
+    }
+
+    val callCal = Calendar.getInstance().apply { timeInMillis = timestampMillis }
+    val nowCal = Calendar.getInstance().apply { timeInMillis = nowMillis }
+    val yesterdayCal = Calendar.getInstance().apply {
+        timeInMillis = nowMillis
+        add(Calendar.DAY_OF_YEAR, -1)
+    }
+
+    val sameYear = callCal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR)
+    val sameDay = sameYear && callCal.get(Calendar.DAY_OF_YEAR) == nowCal.get(Calendar.DAY_OF_YEAR)
+    val isYesterday = callCal.get(Calendar.YEAR) == yesterdayCal.get(Calendar.YEAR) &&
+        callCal.get(Calendar.DAY_OF_YEAR) == yesterdayCal.get(Calendar.DAY_OF_YEAR)
+
+    return when {
+        sameDay -> CallRelativeTimeResult(
+            CallRelativeTimeBucket.HOURS_AGO,
+            (diff / 3_600_000L).toInt().coerceAtLeast(1)
+        )
+        isYesterday -> CallRelativeTimeResult(CallRelativeTimeBucket.YESTERDAY)
+        diff < 7L * 86_400_000L -> {
+            val days = (diff / 86_400_000L).toInt().coerceAtLeast(2)
+            CallRelativeTimeResult(CallRelativeTimeBucket.DAYS_AGO, days)
+        }
+        sameYear -> CallRelativeTimeResult(CallRelativeTimeBucket.DATE_SAME_YEAR)
+        else -> CallRelativeTimeResult(CallRelativeTimeBucket.DATE_OTHER_YEAR)
+    }
+}
+
+internal fun formatCallDurationPlain(durationSeconds: Long): String? {
+    if (durationSeconds <= 0L) return null
+    val hours = durationSeconds / 3600L
+    val minutes = (durationSeconds % 3600L) / 60L
+    val seconds = durationSeconds % 60L
+    return when {
+        hours > 0L -> "${hours}h ${minutes}m"
+        minutes > 0L && seconds > 0L -> "${minutes}m ${seconds}s"
+        minutes > 0L -> "${minutes}m"
+        else -> "${seconds}s"
+    }
+}
+
+@Composable
+private fun formatCallTimeAgoText(timestampMillis: Long, nowMillis: Long): String {
+    val locale = Locale.getDefault()
+    val classified = classifyCallRelativeTime(timestampMillis, nowMillis)
+    return when (classified.bucket) {
+        CallRelativeTimeBucket.JUST_NOW -> stringResource(R.string.call_time_just_now)
+        CallRelativeTimeBucket.MINUTES_AGO -> stringResource(R.string.call_time_minutes_ago, classified.value)
+        CallRelativeTimeBucket.HOURS_AGO -> stringResource(R.string.call_time_hours_ago, classified.value)
+        CallRelativeTimeBucket.YESTERDAY -> stringResource(R.string.time_yesterday)
+        CallRelativeTimeBucket.DAYS_AGO -> stringResource(R.string.call_time_days_ago, classified.value)
+        CallRelativeTimeBucket.DATE_SAME_YEAR -> remember(timestampMillis, locale) {
+            SimpleDateFormat("MMM d", locale).format(Date(timestampMillis))
+        }
+        CallRelativeTimeBucket.DATE_OTHER_YEAR -> remember(timestampMillis, locale) {
+            SimpleDateFormat("MMM d, yyyy", locale).format(Date(timestampMillis))
+        }
+    }
+}
+
+@Composable
+private fun formatCallDurationText(durationSeconds: Long): String? {
+    if (durationSeconds <= 0L) return null
+    val hours = (durationSeconds / 3600L).toInt()
+    val minutes = ((durationSeconds % 3600L) / 60L).toInt()
+    val seconds = (durationSeconds % 60L).toInt()
+    return when {
+        hours > 0 -> stringResource(R.string.call_duration_hours_minutes, hours, minutes)
+        minutes > 0 && seconds > 0 -> stringResource(R.string.call_duration_minutes_seconds, minutes, seconds)
+        minutes > 0 -> stringResource(R.string.call_duration_minutes, minutes)
+        else -> stringResource(R.string.call_duration_seconds, seconds)
     }
 }
 

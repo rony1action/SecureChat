@@ -1022,6 +1022,7 @@ class ChatRepository {
                 calleeId = data["calleeId"] as? String ?: "",
                 type = data["type"] as? String ?: "voice",
                 status = data["status"] as? String ?: "initiated",
+                durationSeconds = (data["durationSeconds"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L,
                 timestamp = parseFlexibleTimestamp(data["timestamp"]) ?: Timestamp.now(),
                 offerSdp = offerMap?.get("sdp") as? String ?: "",
                 answerSdp = answerMap?.get("sdp") as? String ?: ""
@@ -1724,10 +1725,19 @@ class ChatRepository {
         }
     }
 
-    suspend fun updateCallStatus(callId: String, status: String) = withContext(Dispatchers.IO + NonCancellable) {
+    suspend fun updateCallStatus(
+        callId: String,
+        status: String,
+        durationSeconds: Long? = null
+    ) = withContext(Dispatchers.IO + NonCancellable) {
         if (callId.isBlank()) return@withContext
         runCatching {
-            db.collection("calls").document(callId).update("status", status).await()
+            val updates = if (durationSeconds != null && durationSeconds > 0L) {
+                mapOf("status" to status, "durationSeconds" to durationSeconds)
+            } else {
+                mapOf("status" to status)
+            }
+            db.collection("calls").document(callId).update(updates).await()
         }.onFailure { e ->
             Log.w("ChatRepository", "Error updating call status to $status", e)
         }

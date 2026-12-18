@@ -14,9 +14,11 @@ class AppUpdaterTest {
             {
               "tag_name": "build-5",
               "name": "SecureChat 1.0.5",
+              "body": "Faster cross-network calls",
               "assets": [
                 {
                   "name": "SecureChat.apk",
+                  "size": 52428800,
                   "browser_download_url": "https://github.com/rony1action/SecureChat/releases/download/build-5/SecureChat.apk"
                 }
               ]
@@ -27,6 +29,8 @@ class AppUpdaterTest {
         assertNotNull(update)
         assertEquals(5L, update!!.code)
         assertEquals("SecureChat 1.0.5", update.name)
+        assertEquals(52428800L, update.sizeBytes)
+        assertEquals("Faster cross-network calls", update.notes)
         assertEquals(
             "https://github.com/rony1action/SecureChat/releases/download/build-5/SecureChat.apk",
             update.apkUrl
