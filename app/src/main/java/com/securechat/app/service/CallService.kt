@@ -5,6 +5,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.Build
 import android.util.Log
+import com.securechat.app.BuildConfig
 import com.securechat.app.data.model.CallRecord
 import com.securechat.app.data.repository.ChatRepository
 import kotlinx.coroutines.CoroutineScope
@@ -18,13 +19,18 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
+import org.webrtc.Camera1Enumerator
 import org.webrtc.Camera2Enumerator
+import org.webrtc.CameraEnumerator
 import org.webrtc.CameraVideoCapturer
 import org.webrtc.DataChannel
-import org.webrtc.DefaultVideoDecoderFactory
-import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
@@ -35,6 +41,8 @@ import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
+import org.webrtc.SoftwareVideoDecoderFactory
+import org.webrtc.SoftwareVideoEncoderFactory
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoCapturer
 import org.webrtc.VideoSource
@@ -57,6 +65,12 @@ object CallService {
         val turnUrl: String = "",
         val turnUsername: String = "",
         val turnPassword: String = ""
+    )
+
+    data class IceServerEntry(
+        val urls: List<String>,
+        val username: String = "",
+        val credential: String = ""
     )
 
     data class ActiveCallState(
@@ -115,9 +129,12 @@ object CallService {
     private var appContext: Context? = null
 
     private var currentIncomingOfferSdp: String = ""
+    private var appliedOfferSdp: String = ""
     @Volatile
     private var remoteDescriptionApplied = false
     private var appliedAnswerSdp: String = ""
+    @Volatile
+    private var iceRestartAttempted = false
     private val iceLock = Any()
     private val pendingLocalIce = mutableListOf<IceCandidate>()
     private val pendingRemoteIce = mutableListOf<IceCandidate>()
@@ -139,6 +156,151 @@ object CallService {
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .forEach { add(it) }
+    }
+
+    fun defaultBuiltInTurnConfig(): IceRelayConfig = IceRelayConfig(
+        turnUrl = BuildConfig.DEFAULT_TURN_URL.trim(),
+        turnUsername = BuildConfig.DEFAULT_TURN_USERNAME.trim(),
+        turnPassword = BuildConfig.DEFAULT_TURN_PASSWORD
+    )
+
+    fun effectiveIceRelayConfig(
+        customConfig: IceRelayConfig,
+        builtInConfig: IceRelayConfig = defaultBuiltInTurnConfig()
+    ): IceRelayConfig = if (customConfig.turnUrl.isNotBlank()) customConfig else builtInConfig
+
+    private fun normalizeStaticTurnToken(rawToken: String): String? {
+        val token = rawToken.trim()
+        if (token.isBlank()) return null
+        if (token.startsWith("turn:", ignoreCase = true) || token.startsWith("turns:", ignoreCase = true)) {
+            return token
+        }
+        // Accept bare host:port entries like "free.expressturn.com:3478" copied from dashboards.
+        if ("://" !in token && !token.startsWith("http", ignoreCase = true) && !token.startsWith("stun", ignoreCase = true)) {
+            val parts = token.substringBefore('?').split(':')
+            if (parts.size == 2 && parts[0].isNotBlank() && parts[1].toIntOrNull() != null && !token.contains(' ')) {
+                return "turn:$token"
+            }
+        }
+        return null
+    }
+
+    /**
+     * Expands comma-separated static TURN URIs (including bare `host:port`) and ensures
+     * `turn:` endpoints include a `?transport=tcp` fallback so networks blocking UDP still connect.
+     */
+    fun expandStaticTurnUrls(rawTurnUrl: String): List<String> {
+        val result = LinkedHashSet<String>()
+        rawTurnUrl
+            .split(',')
+            .mapNotNull { normalizeStaticTurnToken(it) }
+            .forEach { url ->
+                result.add(url)
+                if (url.startsWith("turn:", ignoreCase = true) && !url.contains("transport=", ignoreCase = true)) {
+                    val separator = if ('?' in url) '&' else '?'
+                    result.add("${url}${separator}transport=tcp")
+                }
+            }
+        return result.toList()
+    }
+
+    fun isValidRelayInput(rawUrl: String): Boolean {
+        val clean = rawUrl.trim()
+        if (clean.isBlank()) return true
+        if (clean.startsWith("https://", ignoreCase = true)) {
+            return clean.length > "https://".length && !clean.contains(' ')
+        }
+        val tokens = clean.split(',').map { it.trim() }.filter { it.isNotBlank() }
+        return tokens.isNotEmpty() && tokens.all { normalizeStaticTurnToken(it) != null }
+    }
+
+    fun parseDynamicIceServersJson(rawJson: String): List<IceServerEntry> {
+        val trimmed = rawJson.trim()
+        if (trimmed.isBlank()) return emptyList()
+        val array = runCatching {
+            if (trimmed.startsWith("{")) {
+                JSONObject(trimmed).optJSONArray("iceServers") ?: JSONArray()
+            } else {
+                JSONArray(trimmed)
+            }
+        }.getOrNull() ?: return emptyList()
+
+        return buildList {
+            for (i in 0 until array.length()) {
+                val item = array.optJSONObject(i) ?: continue
+                val rawUrls = item.opt("urls") ?: item.opt("url")
+                val urlList = when (rawUrls) {
+                    is JSONArray -> (0 until rawUrls.length()).mapNotNull { idx ->
+                        rawUrls.optString(idx).trim().takeIf { isIceScheme(it) }
+                    }
+                    is String -> rawUrls.split(',').map { it.trim() }.filter { isIceScheme(it) }
+                    else -> emptyList()
+                }
+                if (urlList.isNotEmpty()) {
+                    add(
+                        IceServerEntry(
+                            urls = urlList,
+                            username = item.optString("username", "").trim(),
+                            credential = item.optString("credential", "")
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun isIceScheme(url: String): Boolean =
+        url.startsWith("stun:", ignoreCase = true) ||
+            url.startsWith("stuns:", ignoreCase = true) ||
+            url.startsWith("turn:", ignoreCase = true) ||
+            url.startsWith("turns:", ignoreCase = true)
+
+    private suspend fun resolveIceServers(context: Context): List<PeerConnection.IceServer> {
+        val relay = effectiveIceRelayConfig(loadIceRelayConfig(context))
+        val dynamicEntries = if (relay.turnUrl.startsWith("https://", ignoreCase = true)) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    val conn = (URL(relay.turnUrl).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 3_000
+                        readTimeout = 3_000
+                        requestMethod = "GET"
+                    }
+                    try {
+                        if (conn.responseCode in 200..299) {
+                            val body = conn.inputStream.bufferedReader().use { it.readText() }
+                            parseDynamicIceServersJson(body)
+                        } else {
+                            Log.w(TAG, "Dynamic TURN endpoint returned HTTP ${conn.responseCode}")
+                            emptyList()
+                        }
+                    } finally {
+                        conn.disconnect()
+                    }
+                }.onFailure { err ->
+                    Log.w(TAG, "Failed fetching dynamic ICE servers", err)
+                }.getOrDefault(emptyList())
+            }
+        } else {
+            emptyList()
+        }
+
+        return buildList {
+            defaultStunServers.forEach { stun ->
+                add(PeerConnection.IceServer.builder(stun).createIceServer())
+            }
+            expandStaticTurnUrls(relay.turnUrl).forEach { turnUrl ->
+                val builder = PeerConnection.IceServer.builder(turnUrl)
+                if (relay.turnUsername.isNotBlank()) builder.setUsername(relay.turnUsername)
+                if (relay.turnPassword.isNotBlank()) builder.setPassword(relay.turnPassword)
+                add(builder.createIceServer())
+            }
+            dynamicEntries.forEach { entry ->
+                val builder = PeerConnection.IceServer.builder(entry.urls)
+                if (entry.username.isNotBlank()) builder.setUsername(entry.username)
+                if (entry.credential.isNotEmpty()) builder.setPassword(entry.credential)
+                add(builder.createIceServer())
+            }
+        }
     }
 
     fun shouldSurfaceIncomingCall(
@@ -195,8 +357,10 @@ object CallService {
         ensurePeerConnectionFactory(appCtx)
         configureAudioSession(appCtx, speakerOn = isVideoCall)
         remoteDescriptionApplied = false
+        appliedOfferSdp = ""
         appliedAnswerSdp = ""
         currentIncomingOfferSdp = ""
+        iceRestartAttempted = false
         synchronized(iceLock) {
             pendingLocalIce.clear()
             pendingRemoteIce.clear()
@@ -204,6 +368,8 @@ object CallService {
 
         val cachedPeer = repository.getCachedUserProfile(targetUserId)
         val resolvedName = targetUserName.ifBlank { cachedPeer?.displayName.orEmpty() }.ifBlank { targetUserId }
+        appliedOfferSdp = ""
+        iceRestartAttempted = false
 
         activeCallFlow.value = ActiveCallState(
             callId = "",
@@ -237,68 +403,80 @@ object CallService {
             }
         }
 
-        val pc = createConfiguredPeerConnection(appCtx, isCaller = true, isVideoCall = isVideoCall)
-        if (pc == null) {
-            cleanupResources()
-            activeCallFlow.value = null
-            onError("Could not initialize WebRTC audio/video hardware.")
-            return
-        }
-        peerConnection = pc
+        scope.launch {
+            val iceServers = resolveIceServers(appCtx)
+            val current = activeCallFlow.value
+            if (current == null || !current.isOutgoing || current.peerId != targetUserId) return@launch
 
-        val constraints = MediaConstraints().apply {
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", isVideoCall.toString()))
-        }
+            val pc = createConfiguredPeerConnection(
+                context = appCtx,
+                isCaller = true,
+                isVideoCall = isVideoCall,
+                iceServers = iceServers
+            )
+            if (pc == null) {
+                cleanupResources()
+                activeCallFlow.value = null
+                onError("Could not initialize WebRTC audio/video hardware.")
+                return@launch
+            }
+            peerConnection = pc
 
-        pc.createOffer(object : SimpleSdpObserver() {
-            override fun onCreateSuccess(desc: SessionDescription?) {
-                val offer = desc ?: run {
-                    scope.launch {
-                        cleanupResources()
-                        activeCallFlow.value = null
-                        onError("Could not create WebRTC offer.")
-                    }
-                    return
-                }
-                pc.setLocalDescription(object : SimpleSdpObserver() {
-                    override fun onSetSuccess() {
-                        Log.i(TAG, "Caller setLocalDescription(offer) succeeded")
-                        scope.launch {
-                            val result = repository.createOutgoingCall(targetUserId, isVideoCall, offer.description)
-                            result.onSuccess { callId ->
-                                Log.i(TAG, "Created Firestore call offer: $callId")
-                                activeCallFlow.value = activeCallFlow.value?.copy(callId = callId)
-                                flushLocalIceCandidates(callId, isCaller = true)
-                                observeCallSignaling(callId, expectAnswer = true, expectCallerCandidates = false)
-                                startOutgoingRingTimeout(callId)
-                            }.onFailure { e ->
-                                Log.e(TAG, "Failed to create Firestore call offer", e)
-                                cleanupResources()
-                                activeCallFlow.value = null
-                                onError(e.message ?: "Could not start call.")
-                            }
-                        }
-                    }
+            val constraints = MediaConstraints().apply {
+                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", isVideoCall.toString()))
+            }
 
-                    override fun onSetFailure(error: String?) {
+            pc.createOffer(object : SimpleSdpObserver() {
+                override fun onCreateSuccess(desc: SessionDescription?) {
+                    val offer = desc ?: run {
                         scope.launch {
                             cleanupResources()
                             activeCallFlow.value = null
-                            onError(error ?: "Failed to set local offer.")
+                            onError("Could not create WebRTC offer.")
                         }
+                        return
                     }
-                }, offer)
-            }
+                    appliedOfferSdp = offer.description
+                    pc.setLocalDescription(object : SimpleSdpObserver() {
+                        override fun onSetSuccess() {
+                            Log.i(TAG, "Caller setLocalDescription(offer) succeeded")
+                            scope.launch {
+                                val result = repository.createOutgoingCall(targetUserId, isVideoCall, offer.description)
+                                result.onSuccess { callId ->
+                                    Log.i(TAG, "Created Firestore call offer: $callId")
+                                    activeCallFlow.value = activeCallFlow.value?.copy(callId = callId)
+                                    flushLocalIceCandidates(callId, isCaller = true)
+                                    observeCallSignaling(callId, expectAnswer = true, expectCallerCandidates = false)
+                                    startOutgoingRingTimeout(callId)
+                                }.onFailure { e ->
+                                    Log.e(TAG, "Failed to create Firestore call offer", e)
+                                    cleanupResources()
+                                    activeCallFlow.value = null
+                                    onError(e.message ?: "Could not start call.")
+                                }
+                            }
+                        }
 
-            override fun onCreateFailure(error: String?) {
-                scope.launch {
-                    cleanupResources()
-                    activeCallFlow.value = null
-                    onError(error ?: "Failed to create call offer.")
+                        override fun onSetFailure(error: String?) {
+                            scope.launch {
+                                cleanupResources()
+                                activeCallFlow.value = null
+                                onError(error ?: "Failed to set local offer.")
+                            }
+                        }
+                    }, offer)
                 }
-            }
-        }, constraints)
+
+                override fun onCreateFailure(error: String?) {
+                    scope.launch {
+                        cleanupResources()
+                        activeCallFlow.value = null
+                        onError(error ?: "Failed to create call offer.")
+                    }
+                }
+            }, constraints)
+        }
     }
 
     fun onIncomingCallRecord(
@@ -313,6 +491,8 @@ object CallService {
             return
         }
         currentIncomingOfferSdp = record.offerSdp
+        appliedOfferSdp = record.offerSdp
+        iceRestartAttempted = false
         activeCallFlow.value = ActiveCallState(
             callId = record.id,
             peerId = record.callerId,
@@ -355,78 +535,89 @@ object CallService {
         CallForegroundService.syncCallState(appCtx)
         startConnectingHintTimer(state.callId)
 
-        val pc = createConfiguredPeerConnection(appCtx, isCaller = false, isVideoCall = state.isVideoCall)
-        if (pc == null) {
-            scope.launch {
+        scope.launch {
+            val iceServers = resolveIceServers(appCtx)
+            val current = activeCallFlow.value
+            if (current == null || current.callId != state.callId) return@launch
+
+            val pc = createConfiguredPeerConnection(
+                context = appCtx,
+                isCaller = false,
+                isVideoCall = state.isVideoCall,
+                iceServers = iceServers
+            )
+            if (pc == null) {
                 ChatRepository.instance.updateCallStatus(state.callId, "declined")
                 seenFinalizedCallIds.add(state.callId)
                 cleanupResources()
                 activeCallFlow.value = null
                 onError("Could not start WebRTC media.")
+                return@launch
             }
-            return
-        }
-        peerConnection = pc
+            peerConnection = pc
 
-        val remoteOffer = SessionDescription(SessionDescription.Type.OFFER, offerSdp)
-        pc.setRemoteDescription(object : SimpleSdpObserver() {
-            override fun onSetSuccess() {
-                Log.i(TAG, "Callee setRemoteDescription(offer) succeeded for ${state.callId}")
-                scope.launch {
-                    remoteDescriptionApplied = true
-                    flushRemoteIceCandidates()
-                    val answerConstraints = MediaConstraints().apply {
-                        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-                        mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", state.isVideoCall.toString()))
-                    }
-                    pc.createAnswer(object : SimpleSdpObserver() {
-                        override fun onCreateSuccess(desc: SessionDescription?) {
-                            val answer = desc ?: return
-                            pc.setLocalDescription(object : SimpleSdpObserver() {
-                                override fun onSetSuccess() {
-                                    Log.i(TAG, "Callee setLocalDescription(answer) succeeded for ${state.callId}")
-                                    scope.launch {
-                                        ChatRepository.instance.updateCallAnswer(state.callId, answer.description)
-                                        Log.i(TAG, "Callee uploaded answer to Firestore for ${state.callId}")
-                                        flushLocalIceCandidates(state.callId, isCaller = false)
-                                        observeCallSignaling(
-                                            callId = state.callId,
-                                            expectAnswer = false,
-                                            expectCallerCandidates = true,
-                                            observeCandidatesNow = true
-                                        )
-                                    }
-                                }
+            // Begin streaming caller ICE candidates immediately so they queue until remote offer is set.
+            observeCallSignaling(
+                callId = state.callId,
+                expectAnswer = false,
+                expectCallerCandidates = true,
+                observeCandidatesNow = true
+            )
 
-                                override fun onSetFailure(error: String?) {
-                                    Log.w(TAG, "Callee setLocalDescription(answer) failed: $error")
-                                    scope.launch {
-                                        declineIncomingCall()
-                                        onError(error ?: "Failed to prepare answer.")
-                                    }
-                                }
-                            }, answer)
+            val remoteOffer = SessionDescription(SessionDescription.Type.OFFER, offerSdp)
+            pc.setRemoteDescription(object : SimpleSdpObserver() {
+                override fun onSetSuccess() {
+                    Log.i(TAG, "Callee setRemoteDescription(offer) succeeded for ${state.callId}")
+                    scope.launch {
+                        remoteDescriptionApplied = true
+                        flushRemoteIceCandidates()
+                        val answerConstraints = MediaConstraints().apply {
+                            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+                            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", state.isVideoCall.toString()))
                         }
+                        pc.createAnswer(object : SimpleSdpObserver() {
+                            override fun onCreateSuccess(desc: SessionDescription?) {
+                                val answer = desc ?: return
+                                pc.setLocalDescription(object : SimpleSdpObserver() {
+                                    override fun onSetSuccess() {
+                                        Log.i(TAG, "Callee setLocalDescription(answer) succeeded for ${state.callId}")
+                                        scope.launch {
+                                            ChatRepository.instance.updateCallAnswer(state.callId, answer.description)
+                                            Log.i(TAG, "Callee uploaded answer to Firestore for ${state.callId}")
+                                            flushLocalIceCandidates(state.callId, isCaller = false)
+                                        }
+                                    }
 
-                        override fun onCreateFailure(error: String?) {
-                            Log.w(TAG, "Callee createAnswer failed: $error")
-                            scope.launch {
-                                declineIncomingCall()
-                                onError(error ?: "Failed to answer call.")
+                                    override fun onSetFailure(error: String?) {
+                                        Log.w(TAG, "Callee setLocalDescription(answer) failed: $error")
+                                        scope.launch {
+                                            declineIncomingCall()
+                                            onError(error ?: "Failed to prepare answer.")
+                                        }
+                                    }
+                                }, answer)
                             }
-                        }
-                    }, answerConstraints)
-                }
-            }
 
-            override fun onSetFailure(error: String?) {
-                Log.w(TAG, "Callee setRemoteDescription(offer) failed: $error")
-                scope.launch {
-                    declineIncomingCall()
-                    onError(error ?: "Failed to process incoming offer.")
+                            override fun onCreateFailure(error: String?) {
+                                Log.w(TAG, "Callee createAnswer failed: $error")
+                                scope.launch {
+                                    declineIncomingCall()
+                                    onError(error ?: "Failed to answer call.")
+                                }
+                            }
+                        }, answerConstraints)
+                    }
                 }
-            }
-        }, remoteOffer)
+
+                override fun onSetFailure(error: String?) {
+                    Log.w(TAG, "Callee setRemoteDescription(offer) failed: $error")
+                    scope.launch {
+                        declineIncomingCall()
+                        onError(error ?: "Failed to process incoming offer.")
+                    }
+                }
+            }, remoteOffer)
+        }
     }
 
     fun declineIncomingCall() {
@@ -568,6 +759,41 @@ object CallService {
                             }
                         }
                     }, remoteAnswer)
+                } else if (!expectAnswer &&
+                    record.status == "answered" &&
+                    record.offerSdp.isNotBlank() &&
+                    record.offerSdp != appliedOfferSdp &&
+                    activeCallFlow.value?.phase != CallPhase.RINGING_INCOMING
+                ) {
+                    Log.i(TAG, "Callee received restarted ICE offer for $callId")
+                    appliedOfferSdp = record.offerSdp
+                    remoteDescriptionApplied = false
+                    val pc = peerConnection ?: return@collectLatest
+                    val isVideoCall = activeCallFlow.value?.isVideoCall == true
+                    pc.setRemoteDescription(object : SimpleSdpObserver() {
+                        override fun onSetSuccess() {
+                            scope.launch {
+                                remoteDescriptionApplied = true
+                                flushRemoteIceCandidates()
+                                val answerConstraints = MediaConstraints().apply {
+                                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+                                    mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", isVideoCall.toString()))
+                                }
+                                pc.createAnswer(object : SimpleSdpObserver() {
+                                    override fun onCreateSuccess(desc: SessionDescription?) {
+                                        val answer = desc ?: return
+                                        pc.setLocalDescription(object : SimpleSdpObserver() {
+                                            override fun onSetSuccess() {
+                                                scope.launch {
+                                                    ChatRepository.instance.updateCallAnswer(callId, answer.description)
+                                                }
+                                            }
+                                        }, answer)
+                                    }
+                                }, answerConstraints)
+                            }
+                        }
+                    }, SessionDescription(SessionDescription.Type.OFFER, record.offerSdp))
                 }
             }
         }
@@ -605,13 +831,15 @@ object CallService {
             delay(ICE_CONNECTING_HINT_MS)
             val current = activeCallFlow.value
             if (current != null && current.callId == callId && current.phase == CallPhase.CONNECTING) {
-                val hasCustomTurn = appContext?.let { loadIceRelayConfig(it).turnUrl.isNotBlank() } == true
-                val hint = if (hasCustomTurn) {
-                    "Still connecting — verify both devices have internet and your TURN relay credentials."
+                val hasTurn = appContext?.let {
+                    effectiveIceRelayConfig(loadIceRelayConfig(it)).turnUrl.isNotBlank()
+                } == true
+                val hint = if (hasTurn) {
+                    "Still connecting — verify both devices have internet access."
                 } else {
-                    "Still connecting — carrier/Wi-Fi NAT may block direct P2P. Try adding a TURN relay in Settings."
+                    "Still connecting — mobile data / strict routers block direct P2P. Add a free TURN relay (ExpressTURN or Metered) in Settings."
                 }
-                Log.w(TAG, "ICE still CONNECTING after ${ICE_CONNECTING_HINT_MS}ms for $callId (hasCustomTurn=$hasCustomTurn)")
+                Log.w(TAG, "ICE still CONNECTING after ${ICE_CONNECTING_HINT_MS}ms for $callId (hasTurn=$hasTurn)")
                 activeCallFlow.value = current.copy(errorMessage = hint)
             }
         }
@@ -668,11 +896,10 @@ object CallService {
             eglBase = EglBase.create()
         }
         if (peerConnectionFactory == null) {
-            val eglCtx = eglBase!!.eglBaseContext
             peerConnectionFactory = PeerConnectionFactory.builder()
-                .setVideoDecoderFactory(DefaultVideoDecoderFactory(eglCtx))
-                // Prioritize broad VP8/Baseline hardware & software compatibility across MediaTek/Qualcomm devices.
-                .setVideoEncoderFactory(DefaultVideoEncoderFactory(eglCtx, true, false))
+                // Use libvpx VP8/VP9 software codecs to avoid MediaTek/custom-ROM hardware OMX green/black frames.
+                .setVideoDecoderFactory(SoftwareVideoDecoderFactory())
+                .setVideoEncoderFactory(SoftwareVideoEncoderFactory())
                 .createPeerConnectionFactory()
         }
     }
@@ -680,25 +907,10 @@ object CallService {
     private fun createConfiguredPeerConnection(
         context: Context,
         isCaller: Boolean,
-        isVideoCall: Boolean
+        isVideoCall: Boolean,
+        iceServers: List<PeerConnection.IceServer>
     ): PeerConnection? {
         val factory = peerConnectionFactory ?: return null
-        val relay = loadIceRelayConfig(context)
-        val iceServers = buildList {
-            defaultStunServers.forEach { stun ->
-                add(PeerConnection.IceServer.builder(stun).createIceServer())
-            }
-            relay.turnUrl
-                .split(',')
-                .map { it.trim() }
-                .filter { it.isNotBlank() }
-                .forEach { turnUrl ->
-                    val builder = PeerConnection.IceServer.builder(turnUrl)
-                    if (relay.turnUsername.isNotBlank()) builder.setUsername(relay.turnUsername)
-                    if (relay.turnPassword.isNotBlank()) builder.setPassword(relay.turnPassword)
-                    add(builder.createIceServer())
-                }
-        }
 
         val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
@@ -706,7 +918,7 @@ object CallService {
             rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
             tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
-            iceCandidatePoolSize = 2
+            iceCandidatePoolSize = 4
         }
 
         val pc = factory.createPeerConnection(rtcConfig, object : PeerConnection.Observer {
@@ -755,7 +967,7 @@ object CallService {
                 scope.launch {
                     when (newState) {
                         PeerConnection.PeerConnectionState.CONNECTED -> markCallConnected()
-                        PeerConnection.PeerConnectionState.FAILED -> endActiveCall()
+                        PeerConnection.PeerConnectionState.FAILED -> handleIceFailure()
                         else -> {}
                     }
                 }
@@ -806,7 +1018,17 @@ object CallService {
                 surfaceTextureHelper = texHelper
                 videoSource = vSrc
                 localVideoTrackFlow.value = vTrack
-                pc.addTrack(vTrack, listOf("ARDAMS"))
+                val videoSender = pc.addTrack(vTrack, listOf("ARDAMS"))
+                // Cap video bitrate/fps so cross-network TURN/mobile-data links keep steady keyframes.
+                runCatching {
+                    val params = videoSender.parameters
+                    params.encodings.forEach { enc ->
+                        enc.maxBitrateBps = 750_000
+                        enc.minBitrateBps = 120_000
+                        enc.maxFramerate = 24
+                    }
+                    videoSender.parameters = params
+                }
             }
         }
         return pc
@@ -820,7 +1042,11 @@ object CallService {
     )
 
     private fun createCameraCapturerAndFormat(context: Context): CaptureSetup? {
-        val enumerator = Camera2Enumerator(context)
+        val enumerator: CameraEnumerator = if (Camera2Enumerator.isSupported(context)) {
+            Camera2Enumerator(context)
+        } else {
+            Camera1Enumerator(false)
+        }
         val devices = enumerator.deviceNames
         val chosenDevice = devices.firstOrNull { enumerator.isFrontFacing(it) }
             ?: devices.firstOrNull()
@@ -828,12 +1054,12 @@ object CallService {
         val capturer = enumerator.createCapturer(chosenDevice, null) ?: return null
         val formats = enumerator.getSupportedFormats(chosenDevice).orEmpty()
         val chosenFormat = formats
-            .filter { it.width in 320..1280 && it.height in 240..720 }
+            .filter { it.width in 320..960 && it.height in 240..720 }
             .minByOrNull { kotlin.math.abs(it.width - 640) + kotlin.math.abs(it.height - 480) }
             ?: formats.firstOrNull()
         val width = chosenFormat?.width ?: 640
         val height = chosenFormat?.height ?: 480
-        val maxFps = ((chosenFormat?.framerate?.max ?: 30_000) / 1000).coerceIn(15, 30)
+        val maxFps = ((chosenFormat?.framerate?.max ?: 24_000) / 1000).coerceIn(15, 24)
         return CaptureSetup(capturer, width, height, maxFps)
     }
 
@@ -874,10 +1100,54 @@ object CallService {
             when (state) {
                 PeerConnection.IceConnectionState.CONNECTED,
                 PeerConnection.IceConnectionState.COMPLETED -> markCallConnected()
-                PeerConnection.IceConnectionState.FAILED -> endActiveCall()
+                PeerConnection.IceConnectionState.FAILED -> handleIceFailure()
                 else -> {}
             }
         }
+    }
+
+    private fun handleIceFailure() {
+        val current = activeCallFlow.value ?: return
+        if (current.callId.isBlank()) return
+        if (current.isOutgoing && !iceRestartAttempted) {
+            val pc = peerConnection ?: return
+            iceRestartAttempted = true
+            Log.w(TAG, "ICE failed for ${current.callId}; attempting single ICE restart")
+            activeCallFlow.value = current.copy(
+                phase = CallPhase.CONNECTING,
+                errorMessage = "Reconnecting across networks…"
+            )
+            val constraints = MediaConstraints().apply {
+                mandatory.add(MediaConstraints.KeyValuePair("IceRestart", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", current.isVideoCall.toString()))
+            }
+            pc.createOffer(object : SimpleSdpObserver() {
+                override fun onCreateSuccess(desc: SessionDescription?) {
+                    val offer = desc ?: return
+                    appliedOfferSdp = offer.description
+                    pc.setLocalDescription(object : SimpleSdpObserver() {
+                        override fun onSetSuccess() {
+                            scope.launch {
+                                ChatRepository.instance.updateCallOffer(current.callId, offer.description)
+                            }
+                        }
+                    }, offer)
+                }
+            }, constraints)
+            return
+        }
+
+        val hasTurn = appContext?.let {
+            effectiveIceRelayConfig(loadIceRelayConfig(it)).turnUrl.isNotBlank()
+        } == true
+        val failureMessage = if (hasTurn) {
+            "Cross-network call failed. Verify internet connection and TURN relay credentials."
+        } else {
+            "Different-network call blocked by NAT. Add a free TURN relay (ExpressTURN / Metered) in Settings."
+        }
+        Log.e(TAG, "ICE connection failed permanently for ${current.callId} (hasTurn=$hasTurn)")
+        activeCallFlow.value = current.copy(errorMessage = failureMessage)
     }
 
     private fun markCallConnected() {
@@ -904,8 +1174,10 @@ object CallService {
     fun cleanupResources() {
         cancelSignalingJobs()
         remoteDescriptionApplied = false
+        appliedOfferSdp = ""
         appliedAnswerSdp = ""
         currentIncomingOfferSdp = ""
+        iceRestartAttempted = false
         synchronized(iceLock) {
             pendingLocalIce.clear()
             pendingRemoteIce.clear()

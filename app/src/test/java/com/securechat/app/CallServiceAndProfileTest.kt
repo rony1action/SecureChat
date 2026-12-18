@@ -33,6 +33,60 @@ class CallServiceAndProfileTest {
     }
 
     @Test
+    fun expandStaticTurnUrlsAddsTcpFallbackAndValidatesRelayInputs() {
+        val expanded = CallService.expandStaticTurnUrls(
+            "free.expressturn.com:3478, turns:relay.example.org:443, turn:explicit.example.org:3478?transport=udp"
+        )
+        assertEquals(
+            listOf(
+                "turn:free.expressturn.com:3478",
+                "turn:free.expressturn.com:3478?transport=tcp",
+                "turns:relay.example.org:443",
+                "turn:explicit.example.org:3478?transport=udp"
+            ),
+            expanded
+        )
+
+        assertTrue(CallService.isValidRelayInput(""))
+        assertTrue(CallService.isValidRelayInput("free.expressturn.com:3478"))
+        assertTrue(CallService.isValidRelayInput("turn:free.expressturn.com:3478"))
+        assertTrue(CallService.isValidRelayInput("turns:relay.example.org:443, turn:relay.example.org:80"))
+        assertTrue(CallService.isValidRelayInput("https://myapp.metered.live/api/v1/turn/credentials?apiKey=abc123"))
+        assertFalse(CallService.isValidRelayInput("http://insecure.example.com/turn"))
+        assertFalse(CallService.isValidRelayInput("not-a-turn-url"))
+
+        val builtIn = CallService.IceRelayConfig("turn:builtin.example.com:3478", "u1", "p1")
+        assertEquals(builtIn, CallService.effectiveIceRelayConfig(CallService.IceRelayConfig(), builtIn))
+        val custom = CallService.IceRelayConfig("turn:custom.example.com:3478", "u2", "p2")
+        assertEquals(custom, CallService.effectiveIceRelayConfig(custom, builtIn))
+    }
+
+    @Test
+    fun parseDynamicIceServersJsonParsesMeteredArrayAndFiltersUnsupportedSchemes() {
+        val rawJson = """
+            [
+              {"urls": "stun:stun.relay.metered.ca:80"},
+              {
+                "urls": ["turn:global.relay.metered.ca:80", "turn:global.relay.metered.ca:443?transport=tcp"],
+                "username": "ephemeralUser",
+                "credential": "ephemeralPass"
+              },
+              {"urls": "http://ignore.invalid"}
+            ]
+        """.trimIndent()
+
+        val parsed = CallService.parseDynamicIceServersJson(rawJson)
+        assertEquals(2, parsed.size)
+        assertEquals(listOf("stun:stun.relay.metered.ca:80"), parsed[0].urls)
+        assertEquals(
+            listOf("turn:global.relay.metered.ca:80", "turn:global.relay.metered.ca:443?transport=tcp"),
+            parsed[1].urls
+        )
+        assertEquals("ephemeralUser", parsed[1].username)
+        assertEquals("ephemeralPass", parsed[1].credential)
+    }
+
+    @Test
     fun shouldSurfaceIncomingCallFiltersValidRingingOffersOnly() {
         val now = 1_700_000_100_000L
         val freshOffer = CallRecord(

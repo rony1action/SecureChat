@@ -1,8 +1,21 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.google.services)
 }
+
+val localProps = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.isFile) file.inputStream().use { load(it) }
+}
+
+fun resolveBuildSecret(propKey: String, envKey: String): String =
+    (localProps.getProperty(propKey) ?: System.getenv(envKey) ?: "").trim()
+
+fun String.toBuildConfigLiteral(): String =
+    "\"" + replace("\\", "\\\\").replace("\"", "\\\"") + "\""
 
 android {
     namespace = "com.securechat.app"
@@ -17,6 +30,9 @@ android {
         versionName = "1.0.$build"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("String", "DEFAULT_TURN_URL", resolveBuildSecret("turn.url", "TURN_URL").toBuildConfigLiteral())
+        buildConfigField("String", "DEFAULT_TURN_USERNAME", resolveBuildSecret("turn.username", "TURN_USERNAME").toBuildConfigLiteral())
+        buildConfigField("String", "DEFAULT_TURN_PASSWORD", resolveBuildSecret("turn.password", "TURN_PASSWORD").toBuildConfigLiteral())
     }
 
     val keystore = System.getenv("KEYSTORE_FILE")
@@ -48,6 +64,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 

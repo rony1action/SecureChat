@@ -17,7 +17,7 @@ class AppUpdaterTest {
               "assets": [
                 {
                   "name": "SecureChat.apk",
-                  "browser_download_url": "https://github.com/rony1duet/SecureChat/releases/download/build-5/SecureChat.apk"
+                  "browser_download_url": "https://github.com/rony1action/SecureChat/releases/download/build-5/SecureChat.apk"
                 }
               ]
             }
@@ -28,7 +28,7 @@ class AppUpdaterTest {
         assertEquals(5L, update!!.code)
         assertEquals("SecureChat 1.0.5", update.name)
         assertEquals(
-            "https://github.com/rony1duet/SecureChat/releases/download/build-5/SecureChat.apk",
+            "https://github.com/rony1action/SecureChat/releases/download/build-5/SecureChat.apk",
             update.apkUrl
         )
 

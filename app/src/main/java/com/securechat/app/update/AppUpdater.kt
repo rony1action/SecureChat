@@ -17,7 +17,7 @@ import java.net.URL
 data class Update(val code: Long, val name: String, val apkUrl: String)
 
 object AppUpdater {
-    private const val LATEST = "https://api.github.com/repos/rony1duet/SecureChat/releases/latest"
+    private const val LATEST = "https://api.github.com/repos/rony1action/SecureChat/releases/latest"
 
     private fun open(url: String) = (URL(url).openConnection() as HttpURLConnection).apply {
         connectTimeout = 15_000

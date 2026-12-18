@@ -66,6 +66,7 @@ fun CallOverlayScreen(
     val context = LocalContext.current
     val hostView = LocalView.current
     var permissionError by remember(callState.callId) { mutableStateOf<String?>(null) }
+    var remoteFirstFrameRendered by remember(callState.callId, remoteVideoTrack) { mutableStateOf(false) }
     val permissionText = stringResource(R.string.error_call_permission)
 
     // Keep screen awake while call screen is displayed so calls do not drop on screen sleep.
@@ -94,7 +95,7 @@ fun CallOverlayScreen(
     CallOverlayContent(
         callState = callState,
         permissionError = permissionError,
-        hasRemoteVideo = remoteVideoTrack != null,
+        hasRemoteVideo = remoteVideoTrack != null && remoteFirstFrameRendered,
         onAccept = {
             val needed = buildList {
                 if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -127,14 +128,20 @@ fun CallOverlayScreen(
                 }
                 val mirror = if (swapped) callState.isFrontCamera else false
                 if (track != null) {
-                    WebRtcVideoSurface(
-                        track = track,
-                        eglContext = egl,
-                        mirror = mirror,
-                        zOrderMediaOverlay = false,
-                        cornerRadiusDp = 0f,
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    key("primary") {
+                        WebRtcVideoSurface(
+                            track = track,
+                            eglContext = egl,
+                            mirror = mirror,
+                            scalingType = RendererCommon.ScalingType.SCALE_ASPECT_FIT,
+                            zOrderMediaOverlay = false,
+                            cornerRadiusDp = 0f,
+                            onFirstFrameRendered = {
+                                if (!swapped) remoteFirstFrameRendered = true
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
             }
         },
@@ -148,14 +155,20 @@ fun CallOverlayScreen(
                 }
                 val mirror = if (swapped) false else callState.isFrontCamera
                 if (track != null) {
-                    WebRtcVideoSurface(
-                        track = track,
-                        eglContext = egl,
-                        mirror = mirror,
-                        zOrderMediaOverlay = true,
-                        cornerRadiusDp = 16f,
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    key("pip") {
+                        WebRtcVideoSurface(
+                            track = track,
+                            eglContext = egl,
+                            mirror = mirror,
+                            scalingType = RendererCommon.ScalingType.SCALE_ASPECT_FILL,
+                            zOrderMediaOverlay = true,
+                            cornerRadiusDp = 16f,
+                            onFirstFrameRendered = {
+                                if (swapped) remoteFirstFrameRendered = true
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
             }
         }
@@ -233,20 +246,28 @@ fun CallOverlayContent(
                     }
                 }
         ) {
-            // Subtle dark gradient backdrop
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color(0xFF10203A), Color(0xFF09111E))
+            // Subtle dark gradient backdrop (hidden once full-screen remote video renders)
+            if (!showRemoteFullScreen) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(Color(0xFF10203A), Color(0xFF09111E))
+                            )
                         )
-                    )
-            )
+                )
+            }
 
-            // Primary full-screen video track
+            // Primary full-screen video track (kept at 1.dp until first decoded frame avoids black SurfaceView hole)
             if (isVideoLive && primaryVideoContent != null) {
-                Box(modifier = Modifier.fillMaxSize()) {
+                Box(
+                    modifier = if (showRemoteFullScreen) {
+                        Modifier.fillMaxSize()
+                    } else {
+                        Modifier.size(1.dp).align(Alignment.BottomStart)
+                    }
+                ) {
                     primaryVideoContent(swappedVideo)
                 }
                 if (showRemoteFullScreen) {
@@ -505,11 +526,14 @@ private fun WebRtcVideoSurface(
     track: VideoTrack,
     eglContext: EglBase.Context,
     mirror: Boolean,
+    scalingType: RendererCommon.ScalingType = RendererCommon.ScalingType.SCALE_ASPECT_FIT,
     zOrderMediaOverlay: Boolean = false,
     cornerRadiusDp: Float = 0f,
+    onFirstFrameRendered: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var rendererRef by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
+    val latestFirstFrameCallback by rememberUpdatedState(onFirstFrameRendered)
 
     DisposableEffect(track, rendererRef) {
         val renderer = rendererRef
@@ -519,6 +543,7 @@ private fun WebRtcVideoSurface(
         onDispose {
             if (renderer != null) {
                 runCatching { track.removeSink(renderer) }
+                runCatching { renderer.clearImage() }
             }
         }
     }
@@ -535,9 +560,18 @@ private fun WebRtcVideoSurface(
     AndroidView(
         factory = { ctx ->
             SurfaceViewRenderer(ctx).apply {
-                init(eglContext, null)
-                setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-                setEnableHardwareScaler(true)
+                init(
+                    eglContext,
+                    object : RendererCommon.RendererEvents {
+                        override fun onFirstFrameRendered() {
+                            post { latestFirstFrameCallback() }
+                        }
+
+                        override fun onFrameResolutionChanged(videoWidth: Int, videoHeight: Int, rotation: Int) {}
+                    }
+                )
+                setScalingType(scalingType)
+                setEnableHardwareScaler(false)
                 setMirror(mirror)
                 setZOrderMediaOverlay(zOrderMediaOverlay)
                 if (cornerRadiusDp > 0f) {
@@ -554,6 +588,7 @@ private fun WebRtcVideoSurface(
         },
         update = { view ->
             view.setMirror(mirror)
+            view.setScalingType(scalingType)
         },
         modifier = modifier
     )

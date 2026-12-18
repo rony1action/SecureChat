@@ -225,6 +225,7 @@ fun SettingsScreen(
             }
         },
         hasCustomTurnRelay = savedRelayConfig.turnUrl.isNotBlank(),
+        hasBuiltInTurnRelay = CallService.defaultBuiltInTurnConfig().turnUrl.isNotBlank(),
         turnRelayHostSummary = savedRelayConfig.turnUrl,
         showTurnRelayDialog = showTurnRelayDialog,
         onShowTurnRelayDialogChange = {
@@ -243,7 +244,7 @@ fun SettingsScreen(
         turnRelayError = turnRelayError,
         onSaveTurnRelayConfig = {
             val cleanUrl = turnUrlInput.trim()
-            if (cleanUrl.isNotBlank() && !cleanUrl.startsWith("turn:") && !cleanUrl.startsWith("turns:")) {
+            if (!CallService.isValidRelayInput(cleanUrl)) {
                 turnRelayError = turnInvalidMsg
             } else {
                 val updated = CallService.IceRelayConfig(
@@ -298,6 +299,7 @@ fun SettingsScreenContent(
     onRestoreWithRecoveryCode: () -> Unit = {},
     onRotateKeysConfirm: () -> Unit = {},
     hasCustomTurnRelay: Boolean = false,
+    hasBuiltInTurnRelay: Boolean = false,
     turnRelayHostSummary: String = "",
     showTurnRelayDialog: Boolean = false,
     onShowTurnRelayDialogChange: (Boolean) -> Unit = {},
@@ -836,10 +838,16 @@ fun SettingsScreenContent(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = if (hasCustomTurnRelay && turnRelayHostSummary.isNotBlank()) {
-                                    stringResource(R.string.settings_call_config_ready, turnRelayHostSummary)
-                                } else {
-                                    stringResource(R.string.settings_call_config_missing)
+                                text = when {
+                                    hasCustomTurnRelay && turnRelayHostSummary.isNotBlank() -> {
+                                        stringResource(R.string.settings_call_config_ready, turnRelayHostSummary)
+                                    }
+                                    hasBuiltInTurnRelay -> {
+                                        stringResource(R.string.settings_call_config_builtin)
+                                    }
+                                    else -> {
+                                        stringResource(R.string.settings_call_config_missing)
+                                    }
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant

@@ -1692,6 +1692,21 @@ class ChatRepository {
         }
     }
 
+    suspend fun updateCallOffer(callId: String, offerSdp: String) = withContext(Dispatchers.IO + NonCancellable) {
+        if (callId.isBlank() || offerSdp.isBlank()) return@withContext
+        runCatching {
+            db.collection("calls").document(callId).update(
+                "offer",
+                mapOf(
+                    "type" to "offer",
+                    "sdp" to offerSdp
+                )
+            ).await()
+        }.onFailure { e ->
+            Log.e("ChatRepository", "Error updating restarted call offer", e)
+        }
+    }
+
     suspend fun updateCallAnswer(callId: String, answerSdp: String) = withContext(Dispatchers.IO + NonCancellable) {
         if (callId.isBlank()) return@withContext
         runCatching {

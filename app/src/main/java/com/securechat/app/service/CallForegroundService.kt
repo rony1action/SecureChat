@@ -60,7 +60,7 @@ class CallForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureChannels(this)
-        startForegroundForState(CallService.activeCall.value)
+        CallService.activeCall.value?.let { startForegroundForState(it) }
         observeActiveCallState()
         startFirestoreListeners()
     }
@@ -70,7 +70,9 @@ class CallForegroundService : Service() {
             ACTION_STOP_MONITOR -> {
                 stopCallAlerts()
                 releaseWakeLock()
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                cancelCallNotification()
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                NotificationManagerCompat.from(this).cancel(FOREGROUND_NOTIFICATION_ID)
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -111,7 +113,6 @@ class CallForegroundService : Service() {
                     acquireCallWakeLock()
                     if (callState.phase == CallService.CallPhase.RINGING_INCOMING) {
                         startCallAlerts(callState.callId)
-                        postIncomingCallNotification(callState)
                     } else {
                         stopCallAlerts()
                         cancelCallNotification()
@@ -211,12 +212,29 @@ class CallForegroundService : Service() {
     }
 
     private fun startForegroundForState(callState: CallService.ActiveCallState?) {
-        val notification = if (callState != null && callState.phase != CallService.CallPhase.RINGING_INCOMING) {
-            buildOngoingCallNotification(callState)
-        } else {
-            buildBackgroundMonitorNotification()
+        if (callState == null) {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            runCatching {
+                NotificationManagerCompat.from(this).cancel(FOREGROUND_NOTIFICATION_ID)
+            }
+            cancelCallNotification()
+            return
         }
 
+        if (callState.phase == CallService.CallPhase.RINGING_INCOMING) {
+            val incomingNotification = buildIncomingCallNotification(callState)
+            val fgsType = computeForegroundServiceType(callState)
+            val promoted = runCatching {
+                ServiceCompat.startForeground(this, FOREGROUND_NOTIFICATION_ID, incomingNotification, fgsType)
+            }.isSuccess
+            if (!promoted) {
+                postIncomingCallNotification(callState, incomingNotification)
+            }
+            return
+        }
+
+        cancelCallNotification()
+        val notification = buildOngoingCallNotification(callState)
         val fgsType = computeForegroundServiceType(callState)
         runCatching {
             ServiceCompat.startForeground(this, FOREGROUND_NOTIFICATION_ID, notification, fgsType)
@@ -230,7 +248,7 @@ class CallForegroundService : Service() {
                 }
                 ServiceCompat.startForeground(this, FOREGROUND_NOTIFICATION_ID, notification, fallbackType)
             }.onFailure { nested ->
-                Log.e(TAG, "Unable to enter foreground", nested)
+                Log.e(TAG, "Unable to enter foreground for call", nested)
             }
         }
     }
@@ -255,28 +273,6 @@ class CallForegroundService : Service() {
             }
         }
         return mask
-    }
-
-    private fun buildBackgroundMonitorNotification(): Notification {
-        val openAppIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        return NotificationCompat.Builder(this, CHANNEL_BACKGROUND_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(getString(R.string.app_name))
-            .setContentText(getString(R.string.notification_background_monitoring))
-            .setPriority(NotificationCompat.PRIORITY_MIN)
-            .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .setSilent(true)
-            .setOngoing(true)
-            .setShowWhen(false)
-            .setContentIntent(openAppIntent)
-            .build()
     }
 
     private fun buildOngoingCallNotification(callState: CallService.ActiveCallState): Notification {
@@ -313,12 +309,7 @@ class CallForegroundService : Service() {
             .build()
     }
 
-    private fun postIncomingCallNotification(callState: CallService.ActiveCallState) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
+    private fun buildIncomingCallNotification(callState: CallService.ActiveCallState): Notification {
         val fullScreenIntent = PendingIntent.getActivity(
             this,
             201,
@@ -348,7 +339,7 @@ class CallForegroundService : Service() {
             if (callState.isVideoCall) R.string.notification_incoming_video_call
             else R.string.notification_incoming_voice_call
         )
-        val notification = NotificationCompat.Builder(this, CHANNEL_INCOMING_CALL_ID)
+        return NotificationCompat.Builder(this, CHANNEL_INCOMING_CALL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(peer)
             .setContentText(body)
@@ -362,7 +353,18 @@ class CallForegroundService : Service() {
             .addAction(0, getString(R.string.call_action_decline), declineIntent)
             .addAction(0, getString(R.string.call_action_accept), acceptIntent)
             .build()
+    }
 
+    private fun postIncomingCallNotification(
+        callState: CallService.ActiveCallState,
+        preBuilt: Notification? = null
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val notification = preBuilt ?: buildIncomingCallNotification(callState)
         runCatching {
             NotificationManagerCompat.from(this).notify(INCOMING_CALL_NOTIFICATION_ID, notification)
         }
@@ -549,9 +551,13 @@ class CallForegroundService : Service() {
                 action = ACTION_START_MONITOR
             }
             runCatching {
-                ContextCompat.startForegroundService(context.applicationContext, intent)
+                if (CallService.activeCall.value != null) {
+                    ContextCompat.startForegroundService(context.applicationContext, intent)
+                } else {
+                    context.applicationContext.startService(intent)
+                }
             }.onFailure { err ->
-                Log.w(TAG, "Unable to start background monitor service", err)
+                Log.w(TAG, "Unable to start signaling monitor service", err)
             }
         }
 
@@ -560,7 +566,11 @@ class CallForegroundService : Service() {
                 action = ACTION_SYNC_CALL
             }
             runCatching {
-                ContextCompat.startForegroundService(context.applicationContext, intent)
+                if (CallService.activeCall.value != null) {
+                    ContextCompat.startForegroundService(context.applicationContext, intent)
+                } else {
+                    context.applicationContext.startService(intent)
+                }
             }.onFailure { err ->
                 Log.w(TAG, "Unable to sync call foreground service", err)
             }
@@ -579,19 +589,8 @@ class CallForegroundService : Service() {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
             val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
 
-            if (manager.getNotificationChannel(CHANNEL_BACKGROUND_ID) == null) {
-                manager.createNotificationChannel(
-                    NotificationChannel(
-                        CHANNEL_BACKGROUND_ID,
-                        context.getString(R.string.notification_channel_background),
-                        NotificationManager.IMPORTANCE_MIN
-                    ).apply {
-                        setShowBadge(false)
-                        enableLights(false)
-                        enableVibration(false)
-                        setSound(null, null)
-                    }
-                )
+            if (manager.getNotificationChannel(CHANNEL_BACKGROUND_ID) != null) {
+                manager.deleteNotificationChannel(CHANNEL_BACKGROUND_ID)
             }
 
             if (manager.getNotificationChannel(CHANNEL_ONGOING_CALL_ID) == null) {
